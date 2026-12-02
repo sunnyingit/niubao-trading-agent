@@ -1,8 +1,9 @@
 """资金动向 · 热门股票。
 
 三块都用已有口径，不另造数：
-- 龙头：值得看的每个板块，流通市值最大的两只（剔除 ST）
+- 在攻龙头：在攻的每个板块，流通市值最大的两只，再加上当天领涨、还没出现过的两只（剔除 ST）
 - 大单：近 2 个交易日，超大单净额 + 大单净额。单位万元，对外写成亿元
+- 加速：今天的超大单 + 大单 + 中单，比前两个交易日的每天平均还多，或还少
 - 连板加速：2 板及以上，今天的超大单加大单比前两个交易日的每天平均还多，或还少。不含北交所、ST
 """
 
@@ -15,13 +16,13 @@ from app.services import market_sector, market_tape as tape
 
 _ZONE = ZoneInfo("Asia/Shanghai")
 _TOP = 12
-_FLOW_FIELDS = "trade_date,ts_code,name,pct_change,close,buy_elg_amount,buy_lg_amount"
+_FLOW_FIELDS = "trade_date,ts_code,name,pct_change,close,buy_elg_amount,buy_lg_amount,buy_md_amount"
 
 
-def card(today: date | None = None) -> dict:
+def card(today: date | None = None, sectors: list[str] | None = None) -> dict:
     day = today or datetime.now(_ZONE).date()
     book, days = _book(day)
-    leaders, lead_note = _leaders(day)
+    leaders, lead_note = _leaders(day, sectors)
     inflow, outflow = _rank(book, days)
     accel_in, accel_out = _accel(book, days)
     boards, board_day = _boards(day)
@@ -44,35 +45,58 @@ def card(today: date | None = None) -> dict:
         "accel_out": accel_out,
         "board_in": board_in,
         "board_out": board_out,
-        "note": "每只股票的资金是超大单净额加大单净额，按 1、3、5 个交易日累加，单位亿元。股价近 1 日是当天涨跌，近 3 日是收盘价相对 3 个交易日前。大单榜仍按近 2 日这一笔排序。",
+        "note": "大单榜的资金是超大单净额加大单净额。加速入和加速出再把中单净额加进去。都按 1、3、5 个交易日累加，单位亿元。股价近 1 日是当天涨跌，近 3 日是收盘价相对 3 个交易日前。大单榜仍按近 2 日超大单加大单排序。",
     }
 
 
-def _leaders(day: date) -> tuple[list[dict], str]:
-    from app.services.market_page import _sector_picks, _sector_rows, bundle
+def _leaders(day: date, names: list[str] | None = None) -> tuple[list[dict], str]:
+    """names 是板块卡上正在展示的在攻名单。不传才自己现算，避免和左边对不上。"""
+    from app.services.market_page import _sector_boards, _sector_rows, bundle
 
-    parts = bundle(day)
-    picks = _sector_picks(_sector_rows(parts.get("sectors") or {}, parts.get("catalysts")))
+    if names is None:
+        parts = bundle(day)
+        rising = _sector_boards(_sector_rows(parts.get("sectors") or {}, parts.get("catalysts"))).get("rising") or []
+        names = [str(row.get("name") or "") for row in rising]
+    picks = [{"name": name} for name in names if name and market_sector._meta(name)]
     if not picks:
-        return [], "今天没有值得看的板块"
+        return [], "今天没有在攻的板块"
 
     def one(pick: dict) -> list[dict]:
         meta = market_sector._meta(pick["name"])
         if not meta:
             return []
-        trade_day, _board, members = market_sector._board_members(meta, day)
+        trade_day, board, members = market_sector._board_members(meta, day)
         leaders = market_sector._leaders(members, trade_day, limit=2)
-        return [{
-            "name": head.get("name") or "",
-            "ts_code": head.get("ts_code") or "",
-            "pct": head.get("pct"),
-            "role": head.get("role") or "",
-            "sector": pick["name"],
-            "label": pick.get("label") or "",
-        } for head in leaders]
+        gainers = market_sector._gainers(board, members, trade_day, limit=2)
+        rows = [_hot_head(head, pick["name"]) for head in leaders]
+        seen = {row["ts_code"] for row in rows if row.get("ts_code")}
+        for head in gainers:
+            code = head.get("ts_code") or ""
+            if code and code in seen:
+                for row in rows:
+                    if row.get("ts_code") == code and "领涨" not in row["role"]:
+                        row["role"] = (row["role"] + " · 领涨") if row["role"] else "领涨"
+                continue
+            if code:
+                seen.add(code)
+            item = _hot_head(head, pick["name"])
+            item["role"] = "领涨"
+            rows.append(item)
+        return [row for row in rows if row.get("name")]
 
     rows = [row for batch in tape._parallel(picks, one) for row in (batch or [])]
-    return rows, "值得看的每个板块，流通市值最大的两只"
+    return rows, "在攻的每个板块，流通市值最大的两只，再加上当天领涨的两只"
+
+
+def _hot_head(head: dict, sector: str) -> dict:
+    return {
+        "name": head.get("name") or "",
+        "ts_code": head.get("ts_code") or "",
+        "pct": head.get("pct"),
+        "role": head.get("role") or "",
+        "sector": sector,
+        "label": "在攻",
+    }
 
 
 def _book(day: date) -> tuple[dict, list[str]]:
@@ -83,7 +107,7 @@ def _book(day: date) -> tuple[dict, list[str]]:
     loaded = tape._parallel(
         candidates,
         lambda trade_date: tape.cached(
-            f"dcflowbig:{trade_date}",
+            f"dcflowmid:{trade_date}",
             lambda d=trade_date: tape.pro().moneyflow_dc(trade_date=d, fields=_FLOW_FIELDS),
         ),
     )
@@ -97,10 +121,12 @@ def _book(day: date) -> tuple[dict, list[str]]:
             if not code or _st(name) or tape.board_limit(code) is None:
                 continue
             elg, large = tape.num(row.get("buy_elg_amount")), tape.num(row.get("buy_lg_amount"))
-            if elg is None and large is None:
+            mid = tape.num(row.get("buy_md_amount"))
+            if elg is None and large is None and mid is None:
                 continue
             book.setdefault(code, {})[trade_date] = {
                 "net": float(elg or 0) + float(large or 0),
+                "mid": float(mid or 0),
                 "close": tape.num(row.get("close")),
                 "pct": tape.num(row.get("pct_change")),
                 "name": name,
@@ -123,8 +149,13 @@ def _rank(book: dict, days: list[str]) -> tuple[list[dict], list[dict]]:
     return inflow, outflow
 
 
+def _wide(slot: dict) -> float:
+    """加速入/出用的净额：超大单 + 大单 + 中单。"""
+    return float(slot.get("net") or 0) + float(slot.get("mid") or 0)
+
+
 def _accel(book: dict, days: list[str]) -> tuple[list[dict], list[dict]]:
-    """今天的超大单+大单，比前两个交易日的每天平均还多，算加速流入；还少，算加速流出。"""
+    """今天的超大单+大单+中单，比前两个交易日的每天平均还多，算加速流入；还少，算加速流出。"""
     if len(days) < 2:
         return [], []
     today = days[-1]
@@ -133,8 +164,8 @@ def _accel(book: dict, days: list[str]) -> tuple[list[dict], list[dict]]:
     for code, slot in book.items():
         if today not in slot:
             continue
-        now = slot[today]["net"]
-        prev_vals = [slot[day]["net"] for day in earlier if day in slot]
+        now = _wide(slot[today])
+        prev_vals = [_wide(slot[day]) for day in earlier if day in slot]
         if not prev_vals:
             continue
         prev = sum(prev_vals) / len(prev_vals)
@@ -145,8 +176,8 @@ def _accel(book: dict, days: list[str]) -> tuple[list[dict], list[dict]]:
     faster_in.sort(key=lambda item: item[1], reverse=True)
     faster_out.sort(key=lambda item: item[1])
     return (
-        [_flow_item(code, net, info) for code, net, info in faster_in[:_TOP]],
-        [_flow_item(code, net, info) for code, net, info in faster_out[:_TOP]],
+        [_flow_item(code, net, info, "wide") for code, net, info in faster_in[:_TOP]],
+        [_flow_item(code, net, info, "wide") for code, net, info in faster_out[:_TOP]],
     )
 
 
@@ -191,7 +222,7 @@ def _close_streak(code: str) -> tuple[str, tuple[int | None, int | None]]:
 
 
 def _fill_sectors(rows: list[dict]) -> None:
-    """没有板块的股票，用申万行业归到页面上的板块名。龙头行已经带了值得看的板块，不覆盖。"""
+    """没有板块的股票，用申万行业归到页面上的板块名。在攻龙头行已经带了板块，不覆盖。"""
     codes = []
     seen = set()
     for row in rows:
@@ -220,10 +251,19 @@ def _sector_of(code: str) -> tuple[str, str]:
 
 def _stamp(row: dict, book: dict, days: list[str], mvs: dict) -> None:
     slot = book.get(row.get("ts_code") or "") or {}
+    wide = row.get("flow_basis") == "wide"
+
     def flow(n: int):
         if len(days) < n:
             return None
-        picked = [slot[day]["net"] for day in days[-n:] if day in slot]
+        picked = []
+        for day in days[-n:]:
+            if day not in slot:
+                continue
+            amount = slot[day]["net"]
+            if wide:
+                amount += float(slot[day].get("mid") or 0)
+            picked.append(amount)
         if not picked:
             return None
         return round(sum(picked) / 10000.0, 2)
@@ -296,13 +336,16 @@ def _board_accel(ups: list[dict], book: dict, days: list[str], board_day: str) -
     return [row for row, _net in faster_in[:_TOP]], [row for row, _net in faster_out[:_TOP]]
 
 
-def _flow_item(code: str, net_wan: float, info: dict) -> dict:
-    return {
+def _flow_item(code: str, net_wan: float, info: dict, basis: str = "") -> dict:
+    item = {
         "name": info.get("name") or code,
         "ts_code": code,
         "pct": info.get("pct"),
         "amount_yi": round(float(net_wan) / 10000.0, 2),
     }
+    if basis:
+        item["flow_basis"] = basis
+    return item
 
 
 def _st(name: str) -> bool:

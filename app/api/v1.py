@@ -662,7 +662,10 @@ def market_card(name: str):
             return jsonify(quote_card(name, request.args.get("extra") or "", request.args.get("names") or ""))
         if name == "hot":
             from app.services.market_hot import card as hot_card
-            return jsonify(hot_card())
+            picked = None
+            if "sectors" in request.args:
+                picked = [part.strip() for part in (request.args.get("sectors") or "").split(",") if part.strip()][:12]
+            return jsonify(hot_card(sectors=picked))
         if name == "observe":
             from app.services.market_hot import observe, observe_bits
             raw = (request.args.get("codes") or "").strip()
