@@ -457,11 +457,29 @@ def market_reply(ts_code: str):
     stock = resolve_stock(ts_code)
     if stock is None:
         return jsonify({"error": f"未找到股票: {ts_code}"}), 404
+    days = request.args.get("days")
+    side = request.args.get("side")
+    limit = request.args.get("limit")
+    kwargs = {}
+    if days is not None:
+        try:
+            kwargs["days"] = int(days)
+        except ValueError:
+            return jsonify({"error": "days 必须是数字"}), 400
+    if side is not None:
+        kwargs["side"] = side
+    if limit is not None:
+        try:
+            kwargs["limit"] = int(limit)
+        except ValueError:
+            return jsonify({"error": "limit 必须是数字"}), 400
     try:
-        body = build_reply(part)
+        body = build_reply(part, **kwargs)
         body["ts_code"] = stock.ts_code
         body["stock_name"] = stock.name
         return jsonify(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     except Exception as exc:
         log.exception("market reply failed: %s", part)
         return jsonify({"error": str(exc)}), 500
@@ -519,6 +537,34 @@ def market_hot_news():
         return jsonify({"error": str(exc)}), 500
 
 
+@bp.route("/market/official-news", methods=["GET"])
+def market_official_news():
+    """官方公告：证监会、交易所、央行、统计局，近 20 天。"""
+    from app.services.market_intel import build_official
+
+    try:
+        limit = int(request.args.get("limit") or 8)
+    except ValueError:
+        return jsonify({"error": "limit 必须是数字"}), 400
+    try:
+        return jsonify(build_official(limit))
+    except Exception as exc:
+        log.exception("market official-news failed")
+        return jsonify({"error": str(exc)}), 500
+
+
+@bp.route("/market/holding-news", methods=["GET"])
+def market_holding_news():
+    """持仓股票公告。要登录，只看这个用户手里的股票。"""
+    from app.services.market_intel import holding_for_user
+
+    try:
+        return jsonify(holding_for_user(request.args.get("codes") or ""))
+    except Exception as exc:
+        log.exception("market holding-news failed")
+        return jsonify({"error": str(exc)}), 500
+
+
 @bp.route("/market/overseas", methods=["GET"])
 def market_overseas():
     """外盘：美股隔夜指数 + 韩股 KOSPI / 龙头；?extra=105.TSLA,177.000270 追加自选。"""
@@ -549,11 +595,30 @@ def market_overseas_search():
     if not q:
         return jsonify({"status": "ok", "items": []})
     try:
-        items = overseas.search(q, limit=int(request.args.get("limit") or 8))
+        items = overseas.search(q, limit=int(request.args.get("limit") or 8), scope=(request.args.get("scope") or "").strip())
         return jsonify({"status": "ok", "items": items, "q": q})
     except Exception as exc:
         log.exception("market overseas search failed")
         return jsonify({"error": str(exc), "items": []}), 500
+
+
+@bp.route("/market/overseas/kline", methods=["GET"])
+def market_overseas_kline():
+    """外盘 K 线：?secid=100.SPX&period=day|week&limit=120。"""
+    from app.services import market_overseas as overseas
+
+    secid = (request.args.get("secid") or "").strip()
+    try:
+        limit = int(request.args.get("limit") or 120)
+    except ValueError:
+        return jsonify({"error": "limit 要是数字"}), 400
+    try:
+        return jsonify({"status": "ok", **overseas.kline(secid, request.args.get("period") or "day", limit)})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        log.exception("market overseas kline failed")
+        return jsonify({"error": str(exc)}), 502
 
 
 @bp.route("/market/refresh", methods=["POST"])
@@ -581,9 +646,29 @@ def market_tab(name: str):
 @bp.route("/market/card/<name>", methods=["GET"])
 def market_card(name: str):
     """首屏独立卡：fund（或 money）/ team / sector，可与 summary 并行拉。"""
-    from app.services.market_page import CARDS, build_card
+    from app.services.market_page import CARDS, build_card, etf_lookup_card, funds_card, quote_card, turnover_card
 
     try:
+        if name == "turnover":
+            return jsonify(turnover_card())
+        if name == "etf" and (request.args.get("code") or "").strip():
+            return jsonify(etf_lookup_card(request.args.get("code") or ""))
+        if name == "etf":
+            return jsonify(funds_card())
+        if name == "team-pane":
+            from app.services.market_page import team_pane
+            return jsonify(team_pane())
+        if name in ("overseas", "assets"):
+            return jsonify(quote_card(name, request.args.get("extra") or "", request.args.get("names") or ""))
+        if name == "hot":
+            from app.services.market_hot import card as hot_card
+            return jsonify(hot_card())
+        if name == "observe":
+            from app.services.market_hot import observe, observe_bits
+            raw = (request.args.get("codes") or "").strip()
+            if raw:
+                return jsonify(observe_bits([part.strip() for part in raw.split(",") if part.strip()]))
+            return jsonify(observe())
         return jsonify(build_card(name))
     except ValueError:
         return jsonify({"error": "name 必须是 " + "、".join(CARDS) + "（money 等同 fund）"}), 400
@@ -604,6 +689,26 @@ def market_changes():
         return jsonify(changes_view(mode, since))
     except Exception as exc:
         log.exception("market changes failed")
+        return jsonify({"error": str(exc)}), 500
+
+
+@bp.route("/market/flow-top", methods=["GET"])
+def market_flow_top():
+    """全市场东财个股净流入/净流出 TopN。days=1|3|5|10|20|60；side=in|out|both。"""
+    from app.services import market_flow_rank
+
+    try:
+        days = int(request.args.get("days") or 1)
+        limit = int(request.args.get("limit") or 10)
+    except ValueError:
+        return jsonify({"error": "days、limit 必须是数字"}), 400
+    side = (request.args.get("side") or "both").strip().lower()
+    try:
+        return jsonify(market_flow_rank.rank(days=days, side=side, limit=limit))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        log.exception("market flow-top failed")
         return jsonify({"error": str(exc)}), 500
 
 
@@ -659,6 +764,66 @@ def market_settings():
         except (ValueError, TypeError) as exc:
             return jsonify({"error": str(exc)}), 400
     return jsonify({"settings": market_notify.settings(), "channel": market_notify._channel()})
+
+
+@bp.route("/market/intel-groups", methods=["GET", "POST"])
+def market_intel_groups():
+    """特别关注：用户把相关新闻收成一组。要登录。"""
+    from app.services.market_store import get_store
+
+    store = get_store()
+    if request.method == "GET":
+        return jsonify({"status": "ok", "groups": store.intel_groups()})
+    body = request.get_json(silent=True) or {}
+    try:
+        group = store.intel_group_add(body.get("name") or "", body.get("items") or [])
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"status": "ok", "group": group}), 201
+
+
+@bp.route("/market/intel-groups/<int:group_id>", methods=["PATCH", "DELETE"])
+def market_intel_group(group_id: int):
+    from app.services.market_store import get_store
+
+    store = get_store()
+    if request.method == "DELETE":
+        if not store.intel_group_remove(group_id):
+            return jsonify({"error": "没有这个组合"}), 404
+        return jsonify({"status": "ok"})
+    body = request.get_json(silent=True) or {}
+    try:
+        group = store.intel_group_rename(group_id, body.get("name") or "")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if group is None:
+        return jsonify({"error": "没有这个组合"}), 404
+    return jsonify({"status": "ok", "group": group})
+
+
+@bp.route("/market/intel-groups/<int:group_id>/items", methods=["POST"])
+def market_intel_items(group_id: int):
+    from app.services.market_store import get_store
+
+    body = request.get_json(silent=True) or {}
+    payload = body.get("items") if isinstance(body.get("items"), list) else body
+    try:
+        group = get_store().intel_item_add(group_id, payload)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if group is None:
+        return jsonify({"error": "没有这个组合"}), 404
+    return jsonify({"status": "ok", "group": group}), 201
+
+
+@bp.route("/market/intel-groups/<int:group_id>/items/<int:item_id>", methods=["DELETE"])
+def market_intel_item(group_id: int, item_id: int):
+    from app.services.market_store import get_store
+
+    if not get_store().intel_item_remove(group_id, item_id):
+        return jsonify({"error": "没有这条新闻"}), 404
+    group = get_store().intel_group(group_id)
+    return jsonify({"status": "ok", "group": group})
 
 
 @bp.route("/market/etf/<code>", methods=["GET"])

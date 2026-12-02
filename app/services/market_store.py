@@ -45,12 +45,38 @@ CREATE TABLE IF NOT EXISTS setting (
   value TEXT NOT NULL,
   PRIMARY KEY (user_id, key)
 );
+CREATE TABLE IF NOT EXISTS intel_group (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS intel_item (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  group_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  extra TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  ts_code TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  UNIQUE (user_id, group_id, title)
+);
 """
 
 # 索引在 migrate 补齐 user_id 之后再建，避免旧库缺列时 CREATE INDEX 失败
 _INDEXES = """
 CREATE INDEX IF NOT EXISTS event_by_id ON event (user_id, id DESC);
+CREATE INDEX IF NOT EXISTS intel_group_by_user ON intel_group (user_id, id);
+CREATE INDEX IF NOT EXISTS intel_item_by_group ON intel_item (user_id, group_id, id);
 """
+
+INTEL_KINDS = ("news", "official", "hold")
+_INTEL_GROUPS = 30
+_INTEL_ITEMS = 40
 
 
 class MarketStore:
@@ -149,6 +175,175 @@ class MarketStore:
                 "INSERT INTO setting (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value",
                 [(self.user_id, key, json.dumps(value)) for key, value in values.items()],
             )
+
+    # ---- 特别关注：用户自己把相关新闻收成一组
+    def intel_groups(self) -> list[dict]:
+        with self._conn() as conn:
+            groups = conn.execute(
+                "SELECT * FROM intel_group WHERE user_id=? ORDER BY id", (self.user_id,)
+            ).fetchall()
+            items = conn.execute(
+                "SELECT * FROM intel_item WHERE user_id=? ORDER BY id", (self.user_id,)
+            ).fetchall()
+        by_group: dict[int, list[dict]] = {}
+        for row in items:
+            by_group.setdefault(row["group_id"], []).append(_intel_item(row))
+        return [_intel_group(row, by_group.get(row["id"], [])) for row in groups]
+
+    def intel_group(self, group_id: int) -> dict | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM intel_group WHERE id=? AND user_id=?", (group_id, self.user_id)
+            ).fetchone()
+            if row is None:
+                return None
+            items = conn.execute(
+                "SELECT * FROM intel_item WHERE user_id=? AND group_id=? ORDER BY id",
+                (self.user_id, group_id),
+            ).fetchall()
+        return _intel_group(row, [_intel_item(item) for item in items])
+
+    def intel_group_add(self, name: str, items: list | None = None) -> dict:
+        name = _intel_name(name)
+        cleaned = [_intel_clean(item) for item in (items or [])]
+        if len(cleaned) > _INTEL_ITEMS:
+            raise ValueError(f"一组最多 {_INTEL_ITEMS} 条")
+        if len({item["title"] for item in cleaned}) != len(cleaned):
+            raise ValueError("同一组里标题不能重复")
+        now = time.time()
+        with self._lock, self._conn() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM intel_group WHERE user_id=?", (self.user_id,)
+            ).fetchone()[0]
+            if count >= _INTEL_GROUPS:
+                raise ValueError(f"最多 {_INTEL_GROUPS} 个组合")
+            cursor = conn.execute(
+                "INSERT INTO intel_group (user_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (self.user_id, name, now, now),
+            )
+            group_id = cursor.lastrowid
+            _insert_items(conn, self.user_id, group_id, cleaned, now)
+        found = self.intel_group(group_id)
+        assert found is not None
+        return found
+
+    def intel_group_rename(self, group_id: int, name: str) -> dict | None:
+        name = _intel_name(name)
+        now = time.time()
+        with self._lock, self._conn() as conn:
+            cursor = conn.execute(
+                "UPDATE intel_group SET name=?, updated_at=? WHERE id=? AND user_id=?",
+                (name, now, group_id, self.user_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.intel_group(group_id)
+
+    def intel_group_remove(self, group_id: int) -> bool:
+        with self._lock, self._conn() as conn:
+            cursor = conn.execute(
+                "DELETE FROM intel_group WHERE id=? AND user_id=?", (group_id, self.user_id)
+            )
+            if cursor.rowcount == 0:
+                return False
+            conn.execute(
+                "DELETE FROM intel_item WHERE user_id=? AND group_id=?", (self.user_id, group_id)
+            )
+        return True
+
+    def intel_item_add(self, group_id: int, items: list | dict) -> dict | None:
+        batch = items if isinstance(items, list) else [items]
+        cleaned = [_intel_clean(item) for item in batch]
+        if not cleaned:
+            raise ValueError("至少要有一条新闻")
+        if len({item["title"] for item in cleaned}) != len(cleaned):
+            raise ValueError("同一组里标题不能重复")
+        now = time.time()
+        with self._lock, self._conn() as conn:
+            group = conn.execute(
+                "SELECT id FROM intel_group WHERE id=? AND user_id=?", (group_id, self.user_id)
+            ).fetchone()
+            if group is None:
+                return None
+            have = conn.execute(
+                "SELECT COUNT(*) FROM intel_item WHERE user_id=? AND group_id=?",
+                (self.user_id, group_id),
+            ).fetchone()[0]
+            if have + len(cleaned) > _INTEL_ITEMS:
+                raise ValueError(f"一组最多 {_INTEL_ITEMS} 条")
+            _insert_items(conn, self.user_id, group_id, cleaned, now)
+            conn.execute(
+                "UPDATE intel_group SET updated_at=? WHERE id=? AND user_id=?",
+                (now, group_id, self.user_id),
+            )
+        return self.intel_group(group_id)
+
+    def intel_item_remove(self, group_id: int, item_id: int) -> bool:
+        with self._lock, self._conn() as conn:
+            cursor = conn.execute(
+                "DELETE FROM intel_item WHERE id=? AND group_id=? AND user_id=?",
+                (item_id, group_id, self.user_id),
+            )
+            if cursor.rowcount == 0:
+                return False
+            conn.execute(
+                "UPDATE intel_group SET updated_at=? WHERE id=? AND user_id=?",
+                (time.time(), group_id, self.user_id),
+            )
+        return True
+
+
+def _intel_name(name: str) -> str:
+    text = str(name or "").strip()
+    if not text:
+        raise ValueError("组合要有名字")
+    if len(text) > 20:
+        raise ValueError("组合名字最多 20 个字")
+    return text
+
+
+def _intel_clean(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("新闻条目要是对象")
+    kind = str(raw.get("kind") or "news").strip()
+    if kind not in INTEL_KINDS:
+        raise ValueError("kind 只能是 news、official、hold")
+    title = str(raw.get("title") or "").strip()
+    if not title:
+        raise ValueError("新闻要有标题")
+    if len(title) > 120:
+        raise ValueError("标题最多 120 个字")
+    return {
+        "kind": kind,
+        "title": title,
+        "source": str(raw.get("source") or "").strip()[:40],
+        "extra": str(raw.get("extra") or "").strip()[:40],
+        "url": str(raw.get("url") or "").strip()[:500],
+        "ts_code": str(raw.get("ts_code") or "").strip()[:20],
+    }
+
+
+def _intel_item(row) -> dict:
+    return {
+        "id": row["id"], "kind": row["kind"], "title": row["title"], "source": row["source"],
+        "extra": row["extra"], "url": row["url"], "ts_code": row["ts_code"],
+    }
+
+
+def _intel_group(row, items: list[dict]) -> dict:
+    return {"id": row["id"], "name": row["name"], "count": len(items), "items": items}
+
+
+def _insert_items(conn, user_id: str, group_id: int, items: list[dict], now: float) -> None:
+    for item in items:
+        try:
+            conn.execute(
+                "INSERT INTO intel_item (user_id, group_id, kind, title, source, extra, url, ts_code, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id, group_id, item["kind"], item["title"], item["source"], item["extra"], item["url"], item["ts_code"], now),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError("这条已经在这组里") from None
 
 
 _store: MarketStore | None = None

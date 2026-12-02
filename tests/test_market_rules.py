@@ -530,8 +530,8 @@ class SectorPhaseTest(unittest.TestCase):
 class SectorPageTest(unittest.TestCase):
     def sectors(self):
         def row(name, bucket, phase, z, flow, heat=1.0, source="etf"):
-            return {"name": name, "code": "x", "industry": "", "group": "科技", "source": source, "flow": {5: flow}, "flow_rate": None, "size": None,
-                    "money_z": z, "ret5": 0.0, "ret20": 0.0, "ex5": 0.0, "ex20": 0.0, "heat": heat, "position": 0.5, "lever": None, "lever_word": "—",
+            return {"name": name, "code": "x", "industry": "", "group": "科技", "source": source, "flow": {1: flow, 5: flow}, "flow_rate": None, "size": None,
+                    "money_z": z, "money_z1": 0.8, "up_days": 1, "ret5": 0.01, "ret1": -0.01 if flow < 0 else 0.01, "ret20": 0.0, "ex5": 0.0, "ex20": 0.0, "heat": heat, "position": 0.5, "lever": None, "lever_word": "—",
                     "verdict": phase, "tone": "good", "phase": phase, "bucket": bucket, "why": "why", "meaning": rules.MEANING.get(phase, "")}
         return {"rows": [row("A", "flat", "观望", 0.1, 0.0), row("B", "out", "退潮", -2.0, -3.0, heat=1.0),
                          row("C", "main", "主升", 1.2, 5.0, heat=1.4), row("D", "main", "主升", 2.0, 8.0, heat=1.4),
@@ -560,7 +560,7 @@ class SectorPageTest(unittest.TestCase):
         raw = {
             "rows": [{
                 "name": "银行", "code": "x", "industry": "", "group": "金融", "source": "etf",
-                "flow": {5: 5.0}, "flow_rate": None, "size": None, "money_z": 3.0, "price_z": 0.3,
+                "flow": {1: 2.0, 5: 5.0}, "flow_rate": None, "size": None, "money_z": 3.0, "price_z": 0.3,
                 "up_days": 2, "ret5": 0.01, "ret20": 0.0, "ex5": 0.0, "ex20": 0.0, "heat": 1.5,
                 "position": 0.85, "lever": None, "lever_word": "—", "verdict": "高位分歧",
                 "phase": "高位分歧", "tone": "warn", "bucket": "hot_only", "why": "", "weather": "分歧",
@@ -586,10 +586,18 @@ class SectorPageTest(unittest.TestCase):
         # C 深跌不进推荐；G 为 next 可盯；H 为 dip 只进左侧观察
         # I 相位 next 但近几日净流出，不进推荐（避免假「净申购先到」）
         raw["rows"].append({
-            "name": "G", "code": "x", "industry": "", "group": "科技", "source": "etf", "flow": {5: 1.0},
-            "flow_rate": None, "size": None, "money_z": 1.5, "ret5": 0.005, "ret20": 0.0, "ex5": 0.0, "ex20": 0.0,
-            "heat": 1.0, "position": 0.4, "lever": None, "lever_word": "—", "verdict": "净申购先到", "tone": "good",
+            "name": "G", "code": "x", "industry": "", "group": "科技", "source": "etf", "flow": {1: 1.0, 5: 1.0},
+            "flow_rate": None, "size": None, "money_z": 1.5, "money_z1": 0.2, "up_days": 1, "ret5": 0.02, "ret1": 0.01,
+            "ret20": 0.0, "ex5": 0.0, "ex20": 0.0,
+            "heat": 1.4, "position": 0.4, "lever": None, "lever_word": "—", "verdict": "净申购先到", "tone": "good",
             "phase": "净申购先到", "bucket": "next", "why": "why", "meaning": "",
+        })
+        raw["rows"].append({
+            "name": "J", "code": "x", "industry": "", "group": "科技", "source": "etf", "flow": {1: 2.0, 5: 2.0},
+            "flow_rate": None, "size": None, "money_z": 1.6, "money_z1": 0.8, "up_days": 1, "ret5": 0.09, "ret1": 0.02,
+            "ret20": 0.0, "ex5": 0.0, "ex20": 0.0,
+            "heat": 1.5, "position": 0.4, "lever": None, "lever_word": "—", "verdict": "主升", "tone": "good",
+            "phase": "主升", "bucket": "main", "why": "why", "meaning": "",
         })
         raw["rows"].append({
             "name": "H", "code": "x", "industry": "", "group": "科技", "source": "etf", "flow": {5: 2.0},
@@ -610,13 +618,14 @@ class SectorPageTest(unittest.TestCase):
         picks = _sector_picks(rows)
         names = [item["name"] for item in picks]
         self.assertIn("D", names)
-        self.assertIn("F", names)
-        self.assertIn("G", names)
+        self.assertNotIn("F", names)
+        self.assertNotIn("G", names)
+        self.assertNotIn("J", names)
         self.assertNotIn("C", names)
         self.assertNotIn("H", names)
         self.assertNotIn("I", names)
         self.assertEqual(picks[0]["tier"], "follow")
-        self.assertEqual([item["name"] for item in picks if item["tier"] == "watch"], ["G"])
+        self.assertEqual([item["name"] for item in picks if item["tier"] == "watch"], [])
         dips = _sector_dip_watch(rows)
         self.assertEqual([item["name"] for item in dips], ["H"])
         self.assertEqual(dips[0]["label"], "左侧")

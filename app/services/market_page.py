@@ -179,13 +179,13 @@ def _margin_marks(margin: dict) -> list[int]:
     if margin.get("votes") is not None:
         return margin["votes"]
     label, windows = margin.get("label"), margin.get("windows")
-    day30, day60 = _stored(windows, 30), _stored(windows, 60)
+    day5 = _stored(windows, 5)
     if label == "加速下降":
-        return [n for n, value in ((30, day30), (60, day60)) if value is not None and value < -0.05]
-    if label == "在降" and day30 is not None and day30 < -0.02:
-        return [30]
-    if label == "在升" and day30 is not None and day30 > 0.02:
-        return [30, 60] if day60 is not None and day60 > 0 else [30]
+        return [5] if day5 is not None and day5 < -0.05 else []
+    if label == "在降" and day5 is not None and day5 < -0.02:
+        return [5]
+    if label == "在升" and day5 is not None and day5 > 0.02:
+        return [5]
     return []
 
 
@@ -231,24 +231,38 @@ def _store_bundle(payload: dict, day: date, generation: int) -> dict:
     return payload
 
 
+def _bundle_ok(payload: dict | None) -> bool:
+    """结论窗口改过之后，旧缓存里的板块分数不能再当今天的结果。"""
+    if not payload:
+        return False
+    sectors = payload.get("sectors") or {}
+    rows = sectors.get("rows") or []
+    if rows and "down_days" not in rows[0]:
+        return False
+    unlock = payload.get("unlock") or {}
+    if unlock.get("count") and "by_day" not in unlock:
+        return False
+    return sectors.get("conclusion_days") == market_sector.CONCLUSION_DAYS
+
+
 def bundle(today: date | None = None) -> dict:
     """首屏切片。内存或磁盘里有今天的结果就直接给；过了 5 分钟在后台重算。没有今天的就先给上一份。"""
     day = today or datetime.now(_ZONE).date()
     key = _bundle_key(day)
     cached = cache.get(key)
-    if cached is not None:
+    if _bundle_ok(cached):
         return cached
     disk = market_disk.load_bundle(day.isoformat())
     age = market_disk.bundle_age(day.isoformat())
-    if disk is not None and age is not None and age < _BUNDLE_TTL:
+    if _bundle_ok(disk) and age is not None and age < _BUNDLE_TTL:
         cache.set(key, disk, _BUNDLE_TTL)
         return disk
-    if disk is not None:
+    if _bundle_ok(disk):
         _kick(day)
         return disk
     with _BUNDLE_LOCK:
         cached = cache.get(key)
-        if cached is not None:
+        if _bundle_ok(cached):
             return cached
         older = market_disk.latest_bundle()
         if older and older.get("_day") != day.isoformat():
@@ -843,7 +857,7 @@ def _better_worse(parts: dict, mood: dict) -> tuple[list[dict], list[dict]]:
     worse = [
         {
             "short": "两融加速",
-            "text": "两融 3 日深跌，且 30 日也在降",
+            "text": "两融 3 日深跌，且 5 日也在降",
             "met": margin_label == "加速下降",
             "now": f"现在 {margin_label or '没有'}",
         },
@@ -1113,11 +1127,16 @@ def _sector_board_item(row: dict) -> dict:
 
 
 def _sector_rising_ok(row: dict, enter: float) -> bool:
-    """在攻：资金进，且连涨≥2 / 相对大盘偏强 / 放量且近几日不明显跌。"""
+    """在攻：近窗资金偏进，最近一天仍净流入，且最近一天收盘高于前一天；再满足连涨≥2 / 相对偏强 / 放量且近窗不明显跌。"""
     mz = row.get("money_z")
     if mz is None or float(mz) < enter:
         return False
+    last = row.get("flow_day")
+    if last is None or float(last) <= 0:
+        return False
     up = int(row.get("up_days") or 0)
+    if up < 1:
+        return False
     if up >= 2:
         return True
     pz = row.get("price_z")
@@ -1130,6 +1149,15 @@ def _sector_rising_ok(row: dict, enter: float) -> bool:
     return hot and not_down
 
 
+def _sector_exiting_ok(row: dict) -> bool:
+    """在出的最近一天：资金净额为负，且收盘低于前一天。"""
+    last = row.get("flow_day")
+    if last is None or float(last) >= 0:
+        return False
+    ret1 = row.get("ret1")
+    return ret1 is not None and float(ret1) < 0
+
+
 def _sector_boards(rows: list[dict]) -> dict:
     """在攻 / 在出（钱），以及涨 / 跌（自身近窗涨跌）。不凑数补候补。"""
     rising, exiting, up, down = [], [], [], []
@@ -1139,7 +1167,7 @@ def _sector_boards(rows: list[dict]) -> dict:
             enter = _money_enter_of(row)
             if _sector_rising_ok(row, enter):
                 rising.append(row)
-            if float(mz) <= -enter:
+            if float(mz) <= -enter and _sector_exiting_ok(row):
                 exiting.append(row)
         ret = row.get("ret5")
         if ret is None:
@@ -1168,15 +1196,22 @@ def _sector_rows(sectors: dict, catalysts: dict | None = None) -> list[dict]:
     """每个板块一行，按「钱 → 价 → 热度」的分组排序：同一组里钱进得越异常越靠前。"""
     rows = []
     for row in sectors.get("rows") or []:
-        flow = row["flow"].get(sectors.get("conclusion_days", 5))
+        raw = row.get("flow")
+        if isinstance(raw, dict):
+            window = sectors.get("conclusion_days") or market_sector.CONCLUSION_DAYS
+            flow = raw.get(window, raw.get(str(window)))
+            flow_day = raw.get(1, raw.get("1"))
+        else:
+            flow = raw
+            flow_day = row.get("flow_day")
         phase = str(row.get("phase") or "")
         rows.append({
             "name": row["name"], "code": row["code"], "industry": row["industry"], "group": row.get("group", ""), "source": row.get("source", "etf"),
-            "flow": flow, "flow_text": _yi(flow, True), "flows": {str(key): value for key, value in row["flow"].items()},
+            "flow": flow, "flow_day": flow_day, "flow_text": _yi(flow, True), "flows": {str(key): value for key, value in (raw or {}).items()} if isinstance(raw, dict) else {},
             "flow_rate": row.get("flow_rate"), "size": row.get("size"), "money_z": row.get("money_z"),
-            "price_z": row.get("price_z"), "up_days": int(row.get("up_days") or 0),
+            "price_z": row.get("price_z"), "money_z1": row.get("money_z1"), "up_days": int(row.get("up_days") or 0), "down_days": int(row.get("down_days") or 0),
             "mz_hist": row.get("mz_hist") or [], "price_z_hist": row.get("price_z_hist") or [],
-            "ret5": row.get("ret5"), "ret20": row.get("ret20"), "ex5": row.get("ex5"), "ex20": row.get("ex20"),
+            "ret5": row.get("ret5"), "ret1": row.get("ret1"), "ret20": row.get("ret20"), "ex5": row.get("ex5"), "ex20": row.get("ex20"),
             "heat": row["heat"], "heat_text": "—" if row["heat"] is None else f"{row['heat']:.2f}×", "position": row.get("position"),
             "lever": row["lever"], "lever_word": row["lever_word"],
             "verdict": row["verdict"], "tone": row["tone"], "phase": phase, "bucket": row.get("bucket", "flat"), "why": row.get("why", ""),
@@ -1195,26 +1230,33 @@ def _sector_buckets(rows: list[dict]) -> list[dict]:
             if any(row["bucket"] == key for row in rows)]
 
 
-# 近几日涨跌（ret5 为小数）低于此不进「今日关注」；dip 永不进推荐。
-# 另拦：近几日净额在出、钱 Mz 弱于维持门槛——避免「相位还叫净申购先到、账上已在赎回」。
+# 在攻里「放量且近窗不明显跌」的跌幅下限。
 PICK_RET_FLOOR = -0.01
-PICK_MONEY_Z_FLOOR = rules.MONEY_HOLD  # 0.5
+# 值得看：最近一天在涨且资金比平时更进；近 2 日不跌、钱达到「进」、交易没有明显比大盘冷，涨幅不超过 8%，位置不到近 60 日八成。
+PICK_RET_CAP = 0.08
+PICK_HEAT_FLOOR = 0.80
 PICKS_CAP = 5
 DIP_WATCH_CAP = 3
 
 
 def _sector_pick_ok(row: dict) -> bool:
-    """可进推荐：价不明显跌、近几日净额不在出、钱 Mz 够维持门槛。"""
-    ret = row.get("ret5")
-    if ret is not None and float(ret) < PICK_RET_FLOOR:
+    """值得看：钱已进、价格刚起来、交易比大盘热，而且这两天还没大涨。"""
+    if int(row.get("up_days") or 0) < 1:
         return False
-    flow = row.get("flow")
-    if flow is not None and float(flow) < 0:
+    mz1 = row.get("money_z1")
+    if mz1 is None or float(mz1) < rules.MONEY_HOLD:
+        return False
+    ret = row.get("ret5")
+    if ret is None or float(ret) < 0 or float(ret) > PICK_RET_CAP:
+        return False
+    pos = row.get("position")
+    if pos is not None and float(pos) >= rules.POS_HIGH:
         return False
     mz = row.get("money_z")
-    if mz is not None and float(mz) < PICK_MONEY_Z_FLOOR:
+    if mz is None or float(mz) < _money_enter_of(row):
         return False
-    return True
+    heat = row.get("heat")
+    return heat is not None and float(heat) >= PICK_HEAT_FLOOR
 
 
 def _pick_item(row: dict, tier: str, label: str, reason: str) -> dict:
@@ -1233,19 +1275,13 @@ def _pick_item(row: dict, tier: str, label: str, reason: str) -> dict:
 
 
 def _sector_picks(rows: list[dict]) -> list[dict]:
-    """今日关注：可跟(main) → 可盯(next)；过滤价跌/净流出/弱 Mz；最多 PICKS_CAP 个。"""
-    follow = [row for row in rows if row.get("bucket") == "main" and _sector_pick_ok(row)]
-    watch = [row for row in rows if row.get("bucket") == "next" and _sector_pick_ok(row)]
-    out: list[dict] = []
-    for tier, label, reason, pool in (
-        ("follow", "可跟", "价热已确认", follow),
-        ("watch", "可盯", "净申购先到，等确认", watch),
-    ):
-        for row in pool:
-            if len(out) >= PICKS_CAP:
-                return out
-            out.append(_pick_item(row, tier, label, reason))
-    return out
+    """值得看：钱已进、刚涨起来、比大盘热，且近 2 日涨幅还不大。按资金分数从高到低，最多 5 个。"""
+    pool = [row for row in rows if _sector_pick_ok(row)]
+    pool.sort(key=lambda row: -float(row["money_z"]))
+    return [
+        _pick_item(row, "follow", "值得看", "钱已进，价格刚起来，交易比大盘热")
+        for row in pool[:PICKS_CAP]
+    ]
 
 
 def _sector_dip_watch(rows: list[dict]) -> list[dict]:
@@ -2172,6 +2208,284 @@ def build_workbench(today: date | None = None) -> dict:
     return {"status": "ok", "view": "today", **slim, "intraday": intraday}
 
 
+def _md(day: str | None) -> str:
+    text = str(day or "")
+    return text[5:10] if len(text) >= 10 else text
+
+
+def _amount_parts(amount) -> tuple[str, str]:
+    if amount is None:
+        return "—", ""
+    if abs(amount) >= 10000:
+        return f"{amount / 10000:.2f}", "万亿"
+    return f"{round(amount):,}", "亿"
+
+
+def _win(windows: dict, key: int) -> str:
+    if not isinstance(windows, dict):
+        return "—"
+    value = windows.get(key)
+    if value is None:
+        value = windows.get(str(key))
+    text = _pct(value)
+    return text.replace("-", "−").replace("+", "+")
+
+
+def turnover_card(today: date | None = None) -> dict:
+    """成交额这一张卡：成交额、多数股票、涨停跌停、短线情绪。页面只打这一个接口。"""
+    from app.services import market_emotion, market_tape
+
+    day = today or datetime.now(_ZONE).date()
+    turn = market_tape.build("turnover", day)
+    breadth = market_tape.build("breadth", day)
+    limits = market_tape.build("limits", day)
+    emotion = market_emotion.build(day)
+    tm, bm, lm = turn.get("metrics") or {}, breadth.get("metrics") or {}, limits.get("metrics") or {}
+    amount, unit = _amount_parts(tm.get("amount"))
+    mz = tm.get("mz") or {}
+
+    def _heat_word(n: int) -> str:
+        score = mz.get(n)
+        if score is None:
+            score = mz.get(str(n))
+        if score is None:
+            return "没有"
+        if score > 1.5:
+            return "偏热"
+        if score < -1.0:
+            return "偏冷"
+        return "正常"
+
+    hot_n = sum(1 for n in (1, 3, 5) if _heat_word(n) == "偏热")
+    status_tip = (
+        f"1 日{_heat_word(1)}、3 日{_heat_word(3)}、5 日{_heat_word(5)}。"
+        f"这三档里偏热的有 {hot_n} 档：任意两档是活跃，三档都是很活跃。"
+        f"现在是{tm.get('label') or '正常'}。"
+    )
+    base = _yi(tm.get("avg60"))
+    today_amt = _yi(tm.get("amount"))
+    pctile_n = tm.get("pctile_n")
+    year_span = f"最近 {pctile_n} 个交易日" if pctile_n else "最近约 240 个交易日"
+    pctile_txt = "—" if tm.get("pctile") is None else f"{round(tm['pctile'] * 100)}%"
+    turnover_tips = [
+        f"今天成交额 {today_amt}，除以近 60 个交易日平均 {base}，再减 1。比的是平时，不是比昨天。",
+        f"最近 5 个交易日的平均成交额，除以近 60 日平均 {base}，再减 1。",
+        f"最近 30 个交易日的平均成交额，除以近 60 日平均 {base}，再减 1。",
+        "最近 60 日的平均除以它自己，结果固定是 0，不代表这 60 天没有变化。",
+        f"今天这一天，在{year_span}里的位置。{pctile_txt} 表示这些日子里有这么多天的成交额不超过今天。",
+    ]
+    up, down = bm.get("up"), bm.get("down")
+    share = up / (up + down) if up is not None and down is not None and (up + down) else None
+    breadth_status = "涨多跌少 ▲" if share is not None and share >= 0.55 else "跌多涨少 ▼" if share is not None and share <= 0.40 else "涨跌相当"
+    index_of = {row.get("date"): row for row in (tm.get("series_year") or [])}
+    breadth_all = []
+    for row in (bm.get("series_year") or bm.get("series") or []):
+        src = index_of.get(row.get("date")) or {}
+        breadth_all.append({
+            "date": row.get("date"), "up": row.get("up"), "down": row.get("down"),
+            "index": src.get("index"), "index_pct": src.get("index_pct"),
+        })
+    share_txt = "—" if share is None else f"{round(share * 100)}%"
+    highs, lows = bm.get("highs"), bm.get("lows")
+    if up is not None and down is not None:
+        breadth_note = f"今天 {up:,} 涨、{down:,} 跌，上涨占 {share_txt}"
+        if highs is not None and lows is not None:
+            breadth_note += f"；20 日新高 {highs:,} 家、新低 {lows:,} 家"
+        breadth_note += "。"
+    else:
+        breadth_note = breadth.get("text") or ""
+    broken = lm.get("broken_rate")
+    limit_status = "接力偏难 ▼" if broken is not None and broken > 0.40 else "还能接力 ▲" if broken is not None else "—"
+    limit_all = []
+    for row in (lm.get("series_year") or []):
+        src = index_of.get(row.get("date")) or {}
+        limit_all.append({
+            "date": row.get("date"), "up": row.get("up"), "down": row.get("down"),
+            "index": src.get("index"), "index_pct": src.get("index_pct"),
+        })
+    limit_up, limit_down = lm.get("up"), lm.get("down")
+    if limit_up is not None and limit_down is not None:
+        rate_txt = "—" if broken is None else f"{round(broken * 100)}%"
+        height_txt = "—" if lm.get("height") is None else f"{lm.get('height')} 板"
+        limit_note = f"涨停 {limit_up} / 跌停 {limit_down}，最高 {height_txt}，炸板率 {rate_txt}"
+        if lm.get("follow") is not None:
+            follow_n = lm.get("follow_count") or 0
+            follow_now = f"{lm['follow']:+.2f}%".replace("-", "−")
+            limit_note += f"；昨天涨停的 {follow_n} 只今天平均 {follow_now}"
+        limit_note += "。"
+    else:
+        limit_note = limits.get("text") or ""
+    stage = emotion.get("stage") or "没有"
+    last = (emotion.get("last") or {}) if emotion.get("ok") else {}
+    follow = last.get("follow")
+    follow_txt = "—" if follow is None else f"{follow:+.2f}%".replace("-", "−")
+    mood_mark = {"冰点": " ▼", "退潮": " ▼", "修复": " ▲", "发酵": " ▲", "高潮": " ▲"}.get(stage, "")
+    mood_status = stage + mood_mark if stage != "没有" else "—"
+    mood_days = []
+    for row in emotion.get("days") or []:
+        src = index_of.get(row.get("date")) or {}
+        mood_days.append({
+            "date": row.get("date"), "stage": row.get("stage"),
+            "index": src.get("index"), "index_pct": src.get("index_pct"),
+        })
+    if last:
+        height_now = "—" if last.get("height") is None else f"{last.get('height')} 板"
+        mood_note = f"涨停 {last.get('up') if last.get('up') is not None else '—'} / 跌停 {last.get('down') if last.get('down') is not None else '—'}，最高 {height_now}，昨涨停今日 {follow_txt}"
+        if last.get("board_n"):
+            board = last.get("follow_board")
+            board_txt = "—" if board is None else f"{board:+.2f}%".replace("-", "−")
+            mood_note += f"（昨天连板的 {last['board_n']} 只 {board_txt}）"
+        mood_note += "。按当天涨停、跌停和昨涨停的表现判阶段。"
+    else:
+        mood_note = "按当天涨停、跌停和昨涨停的表现判阶段。"
+    return {
+        "status": "ok",
+        "generated_at": datetime.now(_ZONE).strftime("%Y-%m-%d %H:%M"),
+        "tabs": {
+            "turnover": {
+                "title": "成交额", "subtitle": "市场热不热", "value": amount, "unit": unit,
+                "date": _md(tm.get("date")), "status": str(tm.get("label") or "—"), "status_tip": status_tip,
+                "ranges": [["1日", _win(tm.get("windows"), 1)], ["5日", _win(tm.get("windows"), 5)], ["30日", _win(tm.get("windows"), 30)], ["60日", _win(tm.get("windows"), 60)], ["近一年分位", pctile_txt]],
+                "tips": turnover_tips,
+                "note": turn.get("text") or "",
+                "chart": "bars", "series": tm.get("series") or [],
+                "zoom_series": tm.get("series_year") or tm.get("series") or [],
+                "zoom_hint": "近一年沪深日成交额（红涨绿跌），灰线是同期上证。卡片上仍是近 60 个交易日。",
+                "legend": [["上涨日", "#b42318"], ["下跌日", "#1e6b44"], ["上证指数", "#8a919e"]],
+            },
+            "breadth": {
+                "title": "多数股票", "subtitle": "涨的多还是跌的多",
+                "value": "—" if up is None else f"{up:,} / {down:,}", "unit": "家 · 涨/跌",
+                "date": _md(bm.get("date")), "status": breadth_status,
+                "ranges": [["上涨占比", "—" if share is None else f"{round(share * 100)}%"], ["平盘", str(bm.get("flat") if bm.get("flat") is not None else "—")], ["新高", str(bm.get("highs") if bm.get("highs") is not None else "—")], ["新低", str(bm.get("lows") if bm.get("lows") is not None else "—")]],
+                "note": breadth_note,
+                "chart": "pairs", "series": breadth_all[-120:],
+                "zoom_series": breadth_all,
+                "legend": [["上涨", "#b42318"], ["下跌", "#1e6b44"], ["上证指数", "#8a919e"]],
+            },
+            "limits": {
+                "title": "涨停 / 跌停", "subtitle": "家数怎么走",
+                "value": "—" if lm.get("up") is None else str(lm.get("up")), "unit": "家 · 涨停",
+                "date": _md(lm.get("date")), "status": limit_status,
+                "ranges": [["跌停", str(lm.get("down") if lm.get("down") is not None else "—")], ["炸板", str(lm.get("broken") if lm.get("broken") is not None else "—")], ["炸板率", "—" if broken is None else f"{round(broken * 100)}%"], ["最高连板", "—" if lm.get("height") is None else f"{lm.get('height')} 板"]],
+                "note": limit_note,
+                "chart": "pairs", "pair": {"cap": "涨停 / 跌停家数", "up": "涨停", "down": "跌停"},
+                "series": limit_all[-120:], "zoom_series": limit_all,
+                "legend": [["涨停", "#b42318"], ["跌停", "#1e6b44"], ["上证指数", "#8a919e"]],
+            },
+            "mood": {
+                "title": "短线情绪", "subtitle": "近 30 个交易日每天所处阶段",
+                "value": stage, "unit": "今日阶段", "date": _md((emotion.get("days") or [{}])[-1].get("date") if emotion.get("days") else ""),
+                "status": mood_status,
+                "ranges": [["涨停", str(last.get("up") if last.get("up") is not None else "—")], ["跌停", str(last.get("down") if last.get("down") is not None else "—")], ["昨涨停今日", follow_txt], ["最高连板", "—" if last.get("height") is None else f"{last.get('height')} 板"]],
+                "note": mood_note,
+                "chart": "mood", "stages": mood_days,
+                "legend": [["冰点", "#eef0f3"], ["修复", "#e3ecf9"], ["发酵", "#fdeeda"], ["高潮", "#fde8ee"], ["退潮", "#e0f2ea"], ["上证", "#5c6570"]],
+            },
+        },
+    }
+
+
+def _stamp_index(rows: list[dict] | None, index_of: dict) -> list[dict]:
+    out = []
+    for row in rows or []:
+        src = index_of.get(row.get("date")) or {}
+        out.append({**row, "index": src.get("index"), "index_pct": src.get("index_pct")})
+    return out
+
+
+def team_pane(today: date | None = None) -> dict:
+    """国家队页：沿用原来的托市/异动口径，不另写一套。"""
+    day = today or datetime.now(_ZONE).date()
+    parts = bundle(day)
+    raw = parts.get("team") or {}
+    if not raw.get("ok"):
+        return {"status": "ok", "metrics": {
+            "label": "没取到", "note": raw.get("text") or "份额数据没取到，这一项暂时判不了。",
+            "latest_date": "", "windows": {}, "series": [], "series_year": [], "today": None,
+            "footnote": "只看宽基 ETF 份额，次日才到。不进总档。",
+        }}
+    team = _team_ready(raw, parts.get("announce"))
+    total = 0.0
+    points = []
+    for row in team.get("series") or []:
+        delta = float(row.get("delta") or 0)
+        total += delta
+        points.append({
+            "date": row.get("date"), "value": round(total, 2), "delta": round(delta, 2),
+            "index": row.get("index"), "index_pct": row.get("index_pct"), "action": bool(row.get("action")),
+        })
+    today_flow = team.get("today_broad")
+    if isinstance(today_flow, dict):
+        today_flow = today_flow.get("total")
+    return {"status": "ok", "metrics": {
+        "label": team.get("label") or "没托市",
+        "note": _team_headline(team),
+        "latest_date": team.get("latest") or "",
+        "stale": bool(team.get("stale")),
+        "windows": {str(key): value for key, value in (team.get("windows") or {}).items()},
+        "series": points, "series_year": points,
+        "today": None if today_flow is None else round(float(today_flow), 1),
+        "footnote": "只看宽基 ETF 份额，次日才到。不走申购、直接在二级市场买的，份额里看不到。不进总档。",
+    }}
+
+
+def funds_card(today: date | None = None) -> dict:
+    """宽基这张卡：宽基、南向、两融。页面只打这一个接口。"""
+    from app.services import market_tape
+
+    day = today or datetime.now(_ZONE).date()
+    etf = market_tape.build("etf", day)
+    south = market_tape.build("south", day)
+    margin = market_tape.build("margin", day)
+    turn = market_tape.build("turnover", day)
+    index_of = {row.get("date"): row for row in ((turn.get("metrics") or {}).get("series_year") or [])}
+    for doc in (etf, south, margin):
+        metrics = doc.setdefault("metrics", {})
+        metrics["series_year"] = _stamp_index(metrics.get("series_year") or metrics.get("series"), index_of)
+        for item in metrics.get("items") or []:
+            item["series_year"] = _stamp_index(item.get("series_year"), index_of)
+    return {"status": "ok", "etf": etf, "south": south, "margin": margin}
+
+
+def etf_lookup_card(raw: str) -> dict:
+    """下拉里没有的代码，按这一只的份额单独取。"""
+    from app.services import market_tape
+
+    code = market_tape.etf_code(raw)
+    day = datetime.now(_ZONE).date()
+    rows = market_tape.fund_share_rows(code, day) if code else []
+    item = market_tape._etf_item(code, rows)
+    if not item:
+        return {"status": "empty", "item": None}
+    turn = market_tape.build("turnover", day)
+    index_of = {row.get("date"): row for row in ((turn.get("metrics") or {}).get("series_year") or [])}
+    item["series_year"] = _stamp_index(item.get("series_year"), index_of)
+    return {"status": "ok", "item": item}
+
+
+def quote_card(kind: str, extra: str = "", names: str = "") -> dict:
+    """外盘和大类资产各一张卡，各用各的接口。"""
+    from app.services import market_overseas as overseas
+
+    parsed = {}
+    for part in (names or "").split("|"):
+        if ":" in part:
+            sid, nm = part.split(":", 1)
+            if sid.strip() and nm.strip():
+                parsed[sid.strip().upper()] = nm.strip()[:40]
+    data = overseas.build(extra=extra or "", names=parsed or None)
+    metals = {"101.GC00Y", "101.SI00Y", "122.BTC"}
+    items = ((data.get("extra") or {}).get("items") or [])
+    if kind == "assets":
+        return {"status": "ok", "items": [row for row in items if str(row.get("secid") or "").upper() in metals]}
+    world = []
+    for key in ("us", "kr", "tech"):
+        world.extend(((data.get(key) or {}).get("items") or []))
+    world.extend(row for row in items if str(row.get("secid") or "").upper() not in metals)
+    return {"status": "ok", "items": world}
+
+
 def build_card(name: str, today: date | None = None) -> dict:
     """单张卡：fund / team / sector（money 等同 fund）。"""
     key = _CARD_ALIASES.get(name, name)
@@ -2431,7 +2745,7 @@ def _money_card(parts: dict, money: dict) -> dict:
     margin_facts = [{"k": "融资净买入", "v": _yi(net, True), "tone": "good" if (net or 0) > 0 else "bad" if (net or 0) < 0 else "flat"}]
     if not margin_bars:
         if margin.get("mz"):
-            margin_facts = [_mz_fact(margin.get("mz"), n, 1.5, -1.5) for n in (1, 3, 5)] + [_mz_fact(margin.get("mz"), 30, 0, -1.0)] + margin_facts
+            margin_facts = [_mz_fact(margin.get("mz"), n, 1.5, -1.5) for n in (1, 3, 5)] + margin_facts
         else:
             margin_facts = _span_facts(margin.get("windows"), (5, 30), -0.02, 0.02, "在降", "持平", "在升") + margin_facts
     marks = list(money["head"].get("notes") or [])
@@ -2446,14 +2760,14 @@ def _money_card(parts: dict, money: dict) -> dict:
             {"q": "最近交易活跃吗？", "a": {"冷清": "比平时冷清", "活跃": "比平时活跃", "正常": "接近自身常态", "平时": "接近自身常态"}.get(turn.get("label"), "没有"),
              "tone": {"冷清": "bad", "活跃": "good"}.get(turn.get("label"), "flat"),
              "facts": turn_facts, "bars": turn_bars,
-             "detail": "对数成交额的均值直接算 Mz。活跃要 Mz > +1.5，冷清要 Mz < −1.0，对数偏离还要至少 5%。30 日要和另外至少一档同向，最近两天也要同向。图是逐日 1 日 Mz，正红负绿。"},
+             "detail": "对数成交额的均值直接算 Mz。单档活跃要 Mz > +1.5，冷清要 Mz < −1.0，对数偏离还要至少 5%。1、3、5 日里两档偏热是活跃，三档都偏热是很活跃。图是逐日 1 日 Mz，正红负绿。"},
             {"q": "有新钱进场吗？", "a": etf_word, "tone": {"净流入": "good", "净流出": "bad"}.get(etf.get("label"), "flat"),
              "facts": etf_facts, "bars": etf_bars,
              "top": etf.get("top_in") or [],
              "detail": "每只单独算 Mz。累计变化对照 n × M，MAD 按 √n 放大。净流入要 3 日 Mz > +1.5，30 日和 60 日同向，3 日累计至少 0.3%，且没有连续两天净流出。净流出要 3 日 Mz < −1.5，至少 2 天在卖。图是宽基合计日变化的 1 日 Mz。"},
             {"q": "有人在拿钱走吗？", "a": "有" if taking else "暂时没有", "tone": "bad" if taking else "good",
              "facts": margin_facts, "bars": margin_bars,
-             "detail": "累计变化算 Mz，对照 n × M，MAD 按 √n 放大。加速下降要 5 日 Mz < −2.0 且 30 日 Mz < −1.0。在降要 5 日 Mz < −1.5，或 5 日 Mz < −1.0 且 30 日 Mz < −1.5。在升要 5 日 Mz > +1.5 且 30 日 Mz > −1.0。图是融资余额日变化率的逐日 1 日 Mz。「融资净买入」= 当日融资买入 − 融资偿还，只作金额对照，和余额变化、判定不是同一口径。"},
+             "detail": "累计变化算 Mz，对照 n × M，MAD 按 √n 放大。加速下降要 3 日 Mz < −2.0 且 5 日 Mz < −1.0。在降要 3 日 Mz < −1.5，或 3 日 Mz < −1.0 且 5 日 Mz < −1.5。在升要 3 日 Mz > +1.5 且 5 日 Mz > −1.0。图是融资余额日变化率的逐日 1 日 Mz。「融资净买入」= 当日融资买入 − 融资偿还，只作金额对照，和余额变化、判定不是同一口径。"},
         ],
         "means": "",
         "when": _money_when(turn.get("label") or "", etf.get("label") or "", margin.get("label") or "", money["head"].get("label")),
@@ -2560,7 +2874,7 @@ def _fund_tab(parts: dict, day: date) -> dict:
             "turnover", "成交额", "市场热不热", _yi(turn.get("amount")), _age(turn.get("date", ""), day, previous),
             turn.get("label") or "没有", {"冷清": "bad", "活跃": "good"}.get(turn.get("label"), "flat"),
             _mz_stats(turn.get("mz"), (1, 3, 5, 30), turn.get("votes") or []),
-            "Modified Z-Score。对数成交额的均值直接算 Mz = 0.6745 × (均值 − M) / MAD。活跃要 Mz > +1.5，冷清要 Mz < −1.0，对数偏离还要至少 5%。30 日要和另外至少一档同向，最近两天也同向。基线不足时退回 ±10%。",
+            "Modified Z-Score。对数成交额的均值直接算 Mz = 0.6745 × (均值 − M) / MAD。单档活跃要 Mz > +1.5，冷清要 Mz < −1.0，对数偏离还要至少 5%。1、3、5 日里两档偏热是活跃，三档都偏热是很活跃。基线不足时退回 ±10%。",
             story=(f"近 5 天里 {turn['down_days']} 天指数下跌，成交" + ("一直比平时少" if (turn.get("ratio5") or 0) < 0 else "比平时多") + "。") if turn.get("down_days") else "",
             pctile=_pctile_info("成交额处在一年里", turn.get("pctile")),
             chart={"kind": "bars", "unit": "亿元", "points": turn.get("series") or [],
@@ -2584,7 +2898,7 @@ def _fund_tab(parts: dict, day: date) -> dict:
             "margin", "两融余额", "借钱炒股的人多不多", _yi(margin.get("balance")), _age(margin.get("date", ""), day, previous),
             margin.get("label") or "没有", {"在降": "bad", "加速下降": "bad", "在升": "good"}.get(margin.get("label"), "flat"),
             _mz_stats(margin.get("mz"), (1, 3, 5, 30, 60), _margin_marks(margin)),
-            "Modified Z-Score，累计变化对照 n × M，MAD 按 √n 放大。加速下降要 3 日 Mz < −2.0 且 30 日 Mz < −1.0。在降要 3 日 Mz < −1.5，或 3 日 Mz < −1.0 且 30 日 Mz < −1.5。在升要 3 日 Mz > +1.5，且 30 日 Mz > −1.0。样本不足时不判升也不判降。1 日、5 日只展示。",
+            "Modified Z-Score，累计变化对照 n × M，MAD 按 √n 放大。加速下降要 3 日 Mz < −2.0 且 5 日 Mz < −1.0。在降要 3 日 Mz < −1.5，或 3 日 Mz < −1.0 且 5 日 Mz < −1.5。在升要 3 日 Mz > +1.5，且 5 日 Mz > −1.0。样本不足时不判升也不判降。1 日、30 日、60 日只展示。",
             story=f"融资买入占成交 {_pct(margin.get('share'))}；当日融资净买入 {_yi(margin.get('net'), True)}。",
             pctile=_pctile_info("两融余额处在一年里", margin.get("pctile")),
             chart={"kind": "area", "unit": "亿元", "points": _with_index(margin.get("series"), index_by_day),
@@ -2746,7 +3060,8 @@ SECTOR_SCOPE = (
     f"覆盖申万 31 个一级行业：{len(market_sector.UNIVERSE)} 个有代表 ETF 的主题（钱 = 日度净流入÷规模的 {market_sector.CONCLUSION_DAYS} 日累计 Mz），"
     f"{len(market_sector.BASE)} 个没有合适 ETF 的行业按主力净流入÷成交额的同口径 Mz 估算；"
     f"另加 {len(market_sector.CONCEPTS)} 个常看题材（CPO / PCB / 光模块等，东财概念板，钱同估算口径，分组「题材」）；"
-    "在攻=钱进且（连涨≥2、价相对大盘偏强、或放量且近几日不明显跌），放量优先排序；在出=钱出；"
+    "在攻=近窗钱进，且最近一天仍净流入、收盘高于前一天，并满足连涨≥2、价相对大盘偏强、或放量且近窗不明显跌，放量优先排序；在出=近窗钱出，且最近一天仍净流出、收盘低于前一天；"
+    "值得看=最近一天收盘高于前一天且当天资金分数≥0.5，近2日不跌、资金达到进、热度不低于大盘的0.80倍，涨幅不超过8%且位置不到近60日八成；"
     "行上露出钱/价 Mz 白话与净额、热度；今日关注仍是可跟/可盯短名单；左侧观察=dip；"
     "列表状态先价×热再钱、连续 2 日确认。份额晚一天公布。"
 )

@@ -28,7 +28,9 @@ class MarketTapeRuleTest(unittest.TestCase):
         self.assertEqual(judge_turnover_votes({1: "冷清", 3: "冷清", 5: "正常", 30: "冷清"}, ("冷清", "冷清")), "冷清")
         self.assertEqual(judge_turnover_votes({1: "冷清", 3: "正常", 5: "正常", 30: "正常"}, ("冷清", "冷清")), "正常")
         self.assertEqual(judge_turnover_votes({1: "冷清", 3: "冷清", 5: "冷清", 30: "冷清"}, ("冷清", "正常")), "正常")
-        self.assertEqual(judge_turnover_votes({1: "活跃", 3: "活跃", 5: "正常", 30: "活跃"}, ("活跃", "活跃")), "活跃")
+        self.assertEqual(judge_turnover_votes({1: "活跃", 3: "活跃", 5: "正常", 30: "正常"}, ("正常", "正常")), "活跃")
+        self.assertEqual(judge_turnover_votes({1: "活跃", 3: "活跃", 5: "活跃", 30: "正常"}, ("正常", "正常")), "很活跃")
+        self.assertEqual(judge_turnover_votes({1: "活跃", 3: "正常", 5: "正常", 30: "活跃"}, ("活跃", "活跃")), "正常")
 
     def test_etf_and_margin_use_the_three_day_window(self):
         self.assertEqual(judge_etf_signal(2.0, 2.0, 2.0, 0.01, 1, False, True), "净流入")
@@ -55,8 +57,9 @@ class MarketTapeRuleTest(unittest.TestCase):
         rows = [{"trade_date": f"202610{day:02d}", "amount": 20000} for day in range(1, 21)]
         rows += [{"trade_date": f"202611{day:02d}", "amount": 16000} for day in range(1, 6)]
         body = format_turnover(rows, {"20261105": -0.4, "20261104": -0.2, "20261103": -0.1, "20261102": 0.2, "20261101": -0.3})
-        self.assertIn("基线不足", body["text"])
-        self.assertIn("不代表钱在进还是出", body["text"])
+        self.assertIn("只能粗看", body["text"])
+        self.assertNotIn("钱在进", body["text"])
+        self.assertNotIn("钱在出", body["text"])
 
     def test_etf_share_change_times_close_is_yuan_yi(self):
         shares = {"510300.SH": [
@@ -174,6 +177,47 @@ class MarketPageTest(unittest.TestCase):
         body = conclusion("正常", "净流入", "加速下降")
         self.assertEqual(body["label"], "观望")
         self.assertIn("资金在进、热度中性、杠杆在退", body["notes"])
+
+
+class FundShareFetchTest(unittest.TestCase):
+    def test_paging_stops_when_the_next_page_repeats(self):
+        def fetch(offset):
+            if offset == 0:
+                return [{"trade_date": f"202601{i:02d}", "ts_code": "510300.SH", "fd_share": 1} for i in range(1, 21)]
+            return [{"trade_date": "20260101", "ts_code": "510300.SH", "fd_share": 1}]
+
+        with mock.patch.object(market_tape, "_records", side_effect=lambda fetch: fetch() or []):
+            rows = market_tape._page_frames(fetch, page=20)
+        self.assertEqual(len(rows), 20)
+
+    def test_a_short_range_is_replaced_by_the_longer_history(self):
+        short = [{"trade_date": "20261120", "fd_share": 1, "ts_code": "510300.SH"}]
+        long = [{"trade_date": f"2026{m:02d}02", "fd_share": 1, "ts_code": "510300.SH"} for m in range(1, 8)]
+
+        def fund_share(**kwargs):
+            return short if kwargs.get("start_date") else long
+
+        with mock.patch.object(market_tape, "_pro", return_value=mock.Mock(fund_share=fund_share)), \
+             mock.patch.object(market_tape, "_records", side_effect=lambda fetch: fetch() or []):
+            rows = market_tape._load_fund_share("510300.SH", "20260101", "20261126")
+        self.assertGreater(len(market_tape._share_dates(rows)), 1)
+
+    def test_share_rows_keep_the_list_the_loader_already_built(self):
+        from datetime import timedelta
+
+        day = date(2026, 6, 1)
+        rows = []
+        while len(rows) < 90:
+            rows.append({
+                "trade_date": day.strftime("%Y%m%d"),
+                "fd_share": 100.0,
+                "ts_code": "510300.SH",
+            })
+            day += timedelta(days=1)
+        with mock.patch.object(market_tape, "_share_expect_ymd", return_value="20261126"), \
+             mock.patch.object(market_tape, "_load_fund_share", return_value=rows):
+            got = market_tape.fund_share_rows("510300.SH", date(2026, 11, 27))
+        self.assertGreaterEqual(len(market_tape._share_dates(got)), 80)
 
 
 if __name__ == "__main__":

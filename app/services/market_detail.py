@@ -9,7 +9,7 @@ from typing import Any
 
 from app.services import market_page
 
-PARTS = ("fund", "team", "sector", "mood", "cal", "macro")
+PARTS = ("fund", "team", "sector", "mood", "cal", "macro", "topflow")
 
 
 def build_detail(stock: Any | None = None) -> dict:
@@ -68,9 +68,17 @@ def failed_payload(stock: Any | None, error: str) -> dict:
     }
 
 
-def build_reply(part: str) -> dict:
+def build_reply(part: str, **kwargs) -> dict:
     if part not in PARTS:
         raise ValueError("part 必须是 " + "、".join(PARTS))
+    if part == "topflow":
+        from app.services import market_flow_rank
+
+        return market_flow_rank.reply_slice(
+            days=int(kwargs.get("days") or 1),
+            side=str(kwargs.get("side") or "both"),
+            limit=int(kwargs.get("limit") or 10),
+        )
     tab = market_page.build_tab(part)
     return slim_tab(part, tab if isinstance(tab, dict) else {})
 
@@ -211,6 +219,7 @@ _PART_TITLE = {
     "mood": "好不好做",
     "cal": "日历",
     "macro": "宏观",
+    "topflow": "个股资金榜",
 }
 
 

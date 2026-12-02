@@ -1,0 +1,427 @@
+"""资金动向 · 热门股票。
+
+三块都用已有口径，不另造数：
+- 龙头：值得看的每个板块，流通市值最大的两只（剔除 ST）
+- 大单：近 2 个交易日，超大单净额 + 大单净额。单位万元，对外写成亿元
+- 连板加速：2 板及以上，今天的超大单加大单比前两个交易日的每天平均还多，或还少。不含北交所、ST
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from app.services import market_sector, market_tape as tape
+
+_ZONE = ZoneInfo("Asia/Shanghai")
+_TOP = 12
+_FLOW_FIELDS = "trade_date,ts_code,name,pct_change,close,buy_elg_amount,buy_lg_amount"
+
+
+def card(today: date | None = None) -> dict:
+    day = today or datetime.now(_ZONE).date()
+    book, days = _book(day)
+    leaders, lead_note = _leaders(day)
+    inflow, outflow = _rank(book, days)
+    accel_in, accel_out = _accel(book, days)
+    boards, board_day = _boards(day)
+    board_in, board_out = _board_accel(boards, book, days, board_day)
+    mvs = market_sector._circ_mv_map(days[-1]) if days else {}
+    rows = leaders + inflow + outflow + accel_in + accel_out + board_in + board_out
+    _fill_sectors(rows)
+    _fill_streaks(rows)
+    for row in rows:
+        _stamp(row, book, days, mvs)
+    dates = [item for item in (board_day, days[-1] if days else "") if item]
+    return {
+        "date": tape._iso(dates[0]) if dates else "",
+        "flow_days": [tape._iso(item) for item in days[-2:]],
+        "leaders": leaders,
+        "lead_note": lead_note,
+        "inflow": inflow,
+        "outflow": outflow,
+        "accel_in": accel_in,
+        "accel_out": accel_out,
+        "board_in": board_in,
+        "board_out": board_out,
+        "note": "每只股票的资金是超大单净额加大单净额，按 1、3、5 个交易日累加，单位亿元。股价近 1 日是当天涨跌，近 3 日是收盘价相对 3 个交易日前。大单榜仍按近 2 日这一笔排序。",
+    }
+
+
+def _leaders(day: date) -> tuple[list[dict], str]:
+    from app.services.market_page import _sector_picks, _sector_rows, bundle
+
+    parts = bundle(day)
+    picks = _sector_picks(_sector_rows(parts.get("sectors") or {}, parts.get("catalysts")))
+    if not picks:
+        return [], "今天没有值得看的板块"
+
+    def one(pick: dict) -> list[dict]:
+        meta = market_sector._meta(pick["name"])
+        if not meta:
+            return []
+        trade_day, _board, members = market_sector._board_members(meta, day)
+        leaders = market_sector._leaders(members, trade_day, limit=2)
+        return [{
+            "name": head.get("name") or "",
+            "ts_code": head.get("ts_code") or "",
+            "pct": head.get("pct"),
+            "role": head.get("role") or "",
+            "sector": pick["name"],
+            "label": pick.get("label") or "",
+        } for head in leaders]
+
+    rows = [row for batch in tape._parallel(picks, one) for row in (batch or [])]
+    return rows, "值得看的每个板块，流通市值最大的两只"
+
+
+def _book(day: date) -> tuple[dict, list[str]]:
+    """近 30 个有数的交易日。每天记下超大单+大单净额（万元）、收盘价和当天涨跌。"""
+    candidates = tape.open_dates(day, 12)
+    if not candidates:
+        return {}, []
+    loaded = tape._parallel(
+        candidates,
+        lambda trade_date: tape.cached(
+            f"dcflowbig:{trade_date}",
+            lambda d=trade_date: tape.pro().moneyflow_dc(trade_date=d, fields=_FLOW_FIELDS),
+        ),
+    )
+    pairs = [(trade_date, rows) for trade_date, rows in zip(candidates, loaded) if rows]
+    pairs = pairs[-5:]
+    book: dict[str, dict] = {}
+    for trade_date, rows in pairs:
+        for row in rows or []:
+            code = str(row.get("ts_code") or "").strip()
+            name = str(row.get("name") or "")
+            if not code or _st(name) or tape.board_limit(code) is None:
+                continue
+            elg, large = tape.num(row.get("buy_elg_amount")), tape.num(row.get("buy_lg_amount"))
+            if elg is None and large is None:
+                continue
+            book.setdefault(code, {})[trade_date] = {
+                "net": float(elg or 0) + float(large or 0),
+                "close": tape.num(row.get("close")),
+                "pct": tape.num(row.get("pct_change")),
+                "name": name,
+            }
+    return book, [trade_date for trade_date, _rows in pairs]
+
+
+def _rank(book: dict, days: list[str]) -> tuple[list[dict], list[dict]]:
+    window = days[-2:]
+    totals = []
+    for code, slot in book.items():
+        if not any(day in slot for day in window):
+            continue
+        net = sum(slot[day]["net"] for day in window if day in slot)
+        latest = next((slot[day] for day in reversed(days) if day in slot), {})
+        totals.append((code, net, latest))
+    totals.sort(key=lambda item: item[1], reverse=True)
+    inflow = [_flow_item(code, net, info) for code, net, info in totals if net > 0][:_TOP]
+    outflow = [_flow_item(code, net, info) for code, net, info in reversed(totals) if net < 0][:_TOP]
+    return inflow, outflow
+
+
+def _accel(book: dict, days: list[str]) -> tuple[list[dict], list[dict]]:
+    """今天的超大单+大单，比前两个交易日的每天平均还多，算加速流入；还少，算加速流出。"""
+    if len(days) < 2:
+        return [], []
+    today = days[-1]
+    earlier = days[-3:-1] if len(days) >= 3 else days[:-1]
+    faster_in, faster_out = [], []
+    for code, slot in book.items():
+        if today not in slot:
+            continue
+        now = slot[today]["net"]
+        prev_vals = [slot[day]["net"] for day in earlier if day in slot]
+        if not prev_vals:
+            continue
+        prev = sum(prev_vals) / len(prev_vals)
+        if now > 0 and now > prev:
+            faster_in.append((code, now, slot[today]))
+        elif now < 0 and now < prev:
+            faster_out.append((code, now, slot[today]))
+    faster_in.sort(key=lambda item: item[1], reverse=True)
+    faster_out.sort(key=lambda item: item[1])
+    return (
+        [_flow_item(code, net, info) for code, net, info in faster_in[:_TOP]],
+        [_flow_item(code, net, info) for code, net, info in faster_out[:_TOP]],
+    )
+
+
+def _fill_streaks(rows: list[dict]) -> None:
+    """连涨、连跌：收盘比前一天高或低才往下数，和平板块同一套。"""
+    codes = []
+    seen = set()
+    for row in rows:
+        code = row.get("ts_code") or ""
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        codes.append(code)
+    found = {code: pair for code, pair in tape._parallel(codes, _close_streak)}
+    for row in rows:
+        up, down = found.get(row.get("ts_code") or "", (None, None))
+        if up is None and down is None:
+            continue
+        row["up_days"] = up or 0
+        row["down_days"] = down or 0
+
+
+def _close_streak(code: str) -> tuple[str, tuple[int | None, int | None]]:
+    end = datetime.now(_ZONE)
+    stop = end.strftime("%Y%m%d")
+    start = (end - timedelta(days=120)).strftime("%Y%m%d")
+    try:
+        rows = tape.cached(
+            f"hotclose:{code}:{stop}",
+            lambda c=code: tape.pro().daily(ts_code=c, start_date=start, end_date=stop, fields="trade_date,close"),
+        )
+    except Exception:
+        return code, (None, None)
+    closes = []
+    for row in sorted(rows or [], key=lambda item: tape.ymd(item.get("trade_date"))):
+        price = tape.num(row.get("close"))
+        if price:
+            closes.append((tape.ymd(row.get("trade_date")), price))
+    if len(closes) < 2:
+        return code, (None, None)
+    return code, (market_sector.up_days(closes), market_sector.down_days(closes))
+
+
+def _fill_sectors(rows: list[dict]) -> None:
+    """没有板块的股票，用申万行业归到页面上的板块名。龙头行已经带了值得看的板块，不覆盖。"""
+    codes = []
+    seen = set()
+    for row in rows:
+        code = row.get("ts_code") or ""
+        if row.get("sector") or not code or code in seen:
+            continue
+        seen.add(code)
+        codes.append(code)
+    if not codes:
+        return
+    found = dict(tape._parallel(codes, _sector_of))
+    for row in rows:
+        if not row.get("sector"):
+            row["sector"] = found.get(row.get("ts_code") or "") or ""
+
+
+def _sector_of(code: str) -> tuple[str, str]:
+    try:
+        rows = tape.cached(f"holdind:{code}", lambda c=code: tape.pro().index_member_all(ts_code=c, is_new="Y"))
+    except Exception:
+        rows = []
+    info = rows[0] if rows else {}
+    l1, l2, l3 = (str(info.get(key) or "") for key in ("l1_name", "l2_name", "l3_name"))
+    return code, market_sector.sector_for(l1, l2, l3) or l1
+
+
+def _stamp(row: dict, book: dict, days: list[str], mvs: dict) -> None:
+    slot = book.get(row.get("ts_code") or "") or {}
+    def flow(n: int):
+        if len(days) < n:
+            return None
+        picked = [slot[day]["net"] for day in days[-n:] if day in slot]
+        if not picked:
+            return None
+        return round(sum(picked) / 10000.0, 2)
+    latest = slot.get(days[-1]) if days else None
+    pct3 = None
+    if len(days) > 3:
+        now = (slot.get(days[-1]) or {}).get("close")
+        prev = (slot.get(days[-4]) or {}).get("close")
+        if now and prev:
+            pct3 = round((now / prev - 1) * 100, 2)
+    row["flow"] = {str(n): flow(n) for n in (1, 3, 5)}
+    row["pct1"] = None if not latest else latest.get("pct")
+    row["pct3"] = pct3
+    mv = mvs.get(row.get("ts_code") or "")
+    if mv is not None:
+        row["mv"] = round(float(mv), 1)
+
+
+def _boards(day: date) -> tuple[list[dict], str]:
+    for trade_day in reversed(tape.open_dates(day, 6)):
+        rows = tape.cached(f"limit:{trade_day}", lambda d=trade_day: tape.pro().limit_list_d(trade_date=d))
+        if not rows:
+            continue
+        ups = []
+        for row in rows:
+            code = str(row.get("ts_code") or "")
+            if str(row.get("limit") or "") != "U" or tape.board_limit(code) is None:
+                continue
+            name = str(row.get("name") or "")
+            if _st(name):
+                continue
+            times = tape.num(row.get("limit_times"))
+            ups.append({
+                "name": name or code,
+                "ts_code": code,
+                "boards": int(times or 1),
+                "pct": tape.num(row.get("pct_chg")),
+            })
+        ups.sort(key=lambda item: (-item["boards"], -(item["pct"] if item["pct"] is not None else -999)))
+        return ups, trade_day
+    return [], ""
+
+
+def _board_accel(ups: list[dict], book: dict, days: list[str], board_day: str) -> tuple[list[dict], list[dict]]:
+    """连板（2 板起）里，今天的超大单加大单比前两天每天平均还多，或还少。"""
+    if not board_day or board_day not in days:
+        return [], []
+    idx = days.index(board_day)
+    earlier = days[max(0, idx - 2):idx]
+    if not earlier:
+        return [], []
+    faster_in, faster_out = [], []
+    for row in ups:
+        if int(row.get("boards") or 0) < 2:
+            continue
+        slot = book.get(row.get("ts_code") or "") or {}
+        if board_day not in slot:
+            continue
+        now = slot[board_day]["net"]
+        prev_vals = [slot[day]["net"] for day in earlier if day in slot]
+        if not prev_vals:
+            continue
+        prev = sum(prev_vals) / len(prev_vals)
+        if now > 0 and now > prev:
+            faster_in.append((row, now))
+        elif now < 0 and now < prev:
+            faster_out.append((row, now))
+    faster_in.sort(key=lambda item: (-item[0]["boards"], -item[1]))
+    faster_out.sort(key=lambda item: (-item[0]["boards"], item[1]))
+    return [row for row, _net in faster_in[:_TOP]], [row for row, _net in faster_out[:_TOP]]
+
+
+def _flow_item(code: str, net_wan: float, info: dict) -> dict:
+    return {
+        "name": info.get("name") or code,
+        "ts_code": code,
+        "pct": info.get("pct"),
+        "amount_yi": round(float(net_wan) / 10000.0, 2),
+    }
+
+
+def _st(name: str) -> bool:
+    text = str(name or "").upper().replace(" ", "")
+    return text.startswith(("ST", "*ST", "ＳＴ", "＊ＳＴ"))
+
+
+def observe_bits(codes: list[str]) -> dict:
+    """按给定代码补股票观察用的行情和资金，不读默认账户的持仓。"""
+    from app.services.series import get_bars, get_flow_daily
+    from app.synthesis.watchlist import stock_of
+
+    uniq = []
+    for code in codes:
+        code = str(code or "").strip().upper()
+        if code and code not in uniq:
+            uniq.append(code)
+    uniq = uniq[:40]
+    stats = {code: bits for code, bits in tape._parallel(uniq, lambda code: _watch_bits(code, get_bars, get_flow_daily, stock_of))}
+    return {"bits": stats}
+
+
+def observe(today: date | None = None) -> dict:
+    """股票观察：只做持有和想买。行情用日线，大单用东财净额。"""
+    from app.services.holdings_data import Data
+    from app.services.holdings_page import Context, summary, tab_buy
+    from app.services.holdings_store import get_store
+    from app.services.series import get_bars, get_flow_daily
+    from app.synthesis.watchlist import stock_of
+
+    day = today or datetime.now(_ZONE).date()
+    ctx = Context(get_store(), Data(day), day)
+    held = summary(ctx).get("rows") or []
+    wishes = tab_buy(ctx).get("items") or []
+    codes = []
+    for row in held + wishes:
+        code = row.get("ts_code") or ""
+        if code and code not in codes:
+            codes.append(code)
+    stats = {code: bits for code, bits in tape._parallel(codes, lambda code: _watch_bits(code, get_bars, get_flow_daily, stock_of))}
+    return {
+        "hold": [_watch_hold(row, stats.get(row.get("ts_code") or "") or {}) for row in held],
+        "want": [_watch_want(row, stats.get(row.get("ts_code") or "") or {}) for row in wishes],
+    }
+
+
+def _watch_bits(code, get_bars, get_flow_daily, stock_of) -> tuple[str, dict]:
+    empty = {"flow1": None, "flow3": None, "amount": None, "turn": None, "ret5": None, "price": None, "pct": None}
+    try:
+        stock = stock_of({"ts_code": code, "name": code})
+        bars = (get_bars(stock, 8).get("items") or [])
+        flows = (get_flow_daily(stock, 5).get("items") or [])
+    except Exception:
+        return code, empty
+    last = bars[-1] if bars else {}
+    price = tape.num(last.get("close"))
+    pct = tape.num(last.get("pct_chg"))
+    amount = tape.num(last.get("amount"))
+    turn = tape.num(last.get("turnover_rate"))
+    closes = [tape.num(row.get("close")) for row in bars]
+    closes = [value for value in closes if value]
+    ret5 = None
+    if len(closes) >= 6 and closes[-6]:
+        ret5 = round((closes[-1] / closes[-6] - 1) * 100, 2)
+    nets = [tape.num(row.get("net_amount")) for row in flows]
+    nets = [value for value in nets if value is not None]
+    flow1 = round(nets[-1] / 10000.0, 2) if nets else None
+    flow3 = round(sum(nets[-3:]) / 10000.0, 2) if len(nets) >= 3 else None
+    return code, {
+        "flow1": flow1, "flow3": flow3,
+        "amount": None if amount is None else round(amount / 100000.0, 2),
+        "turn": None if turn is None else round(turn, 2),
+        "ret5": ret5, "price": price, "pct": pct,
+    }
+
+
+def _watch_base(row: dict, bits: dict) -> dict:
+    sector = row.get("sector") or {}
+    price = row.get("price") if row.get("price") is not None else bits.get("price")
+    pct = row.get("change_pct") if row.get("change_pct") is not None else bits.get("pct")
+    return {
+        "ts_code": row.get("ts_code") or "",
+        "name": row.get("name") or "",
+        "code": str(row.get("ts_code") or "")[:6],
+        "sector": sector.get("name") or "",
+        "price": price,
+        "pct": pct,
+        "flow1": bits.get("flow1"),
+        "flow3": bits.get("flow3"),
+        "amount": bits.get("amount"),
+        "turn": bits.get("turn"),
+        "ret5": bits.get("ret5"),
+    }
+
+
+def _watch_hold(row: dict, bits: dict) -> dict:
+    item = _watch_base(row, bits)
+    bits_note = []
+    pnl = row.get("pnl_pct")
+    if pnl is not None:
+        bits_note.append("持仓盈亏 " + ("+" if pnl > 0 else "−" if pnl < 0 else "") + f"{abs(pnl) * 100:.1f}%")
+    if row.get("avg") is not None:
+        bits_note.append(f"成本 {row['avg']:.2f}")
+    if row.get("flip"):
+        bits_note.append(str(row["flip"]))
+    item["note"] = " · ".join(bits_note)
+    return item
+
+
+def _watch_want(row: dict, bits: dict) -> dict:
+    item = _watch_base(row, bits)
+    parts = []
+    if row.get("reason"):
+        parts.append(str(row["reason"]))
+    conds = row.get("conditions") or []
+    if conds:
+        parts.append(f"条件 {row.get('met') or 0} / {len(conds)}")
+    status = (row.get("status") or {}).get("text")
+    if status:
+        parts.append(str(status))
+    item["note"] = " · ".join(parts)
+    return item
