@@ -455,7 +455,7 @@ def conclusion(turnover: str, etf: str, margin: str) -> dict:
     elif lean == "偏弱":
         summary = "成交冷清，借钱炒股的余额还在降，没有新钱推动。"
     else:
-        summary = "成交、宽基和两融没有一起指向进场或撤出。"
+        summary = f"成交{turnover}、宽基{etf}、两融{margin}，没有一起指向进场或撤出。"
     return {
         "label": lean,
         "gate": gate,
@@ -532,6 +532,26 @@ def _theme_view(last: dict) -> dict | None:
         elif follow is not None and follow < 0:
             detail += "；主线今天翻绿，先不算有主线"
     return {"word": word, "detail": detail, "tone": {"有主线": "good", "主线在退": "bad"}.get(word, "flat")}
+
+
+def _theme_persist(days: list[dict]) -> str | None:
+    """主线有没有接着走。只看最近两个交易日，门槛和「有主线」相同（前三占比 35%）。
+
+    今天已经是有主线，今天排第一的行业昨天也在前三，并且昨天前三占比也到 35%，才算近期在持续；
+    今天有主线但接不上昨天，写成近期没持续、一日游概率大。今天不是有主线，就不另写这句。
+    """
+    usable = [row for row in days if row.get("themes")]
+    if len(usable) < 2:
+        return None
+    today, yesterday = usable[-1], usable[-2]
+    if (_theme_view(today) or {}).get("word") != "有主线":
+        return None
+    lead = (today.get("themes") or [{}])[0].get("name")
+    names = {item.get("name") for item in (yesterday.get("themes") or [])}
+    share = yesterday.get("theme_share")
+    if lead and lead in names and share is not None and share >= 0.35:
+        return "近期主线在持续"
+    return "近期主线没持续，一日游概率大"
 
 
 def _mood_notes(
@@ -674,6 +694,11 @@ def _mood_card(parts: dict) -> dict:
                       + ("" if volume["pctile"] is None else f"；处在近一年的 {round(volume['pctile'] * 100)}% 分位"),
         })
     theme_view = _theme_view(emotion["last"]) if emotion.get("ok") else None
+    if theme_view:
+        persist = _theme_persist(emotion.get("days") or [])
+        if persist:
+            theme_view["persist"] = persist
+            theme_view["detail"] += "；" + persist
     if theme_view:
         top = (emotion.get("last") or {}).get("themes") or []
         theme_facts = []
@@ -2670,7 +2695,7 @@ def summarize(parts: dict, day: date) -> dict:
             "signals": signals, "better": better, "worse": worse,
             "phase_label": session["phase_label"],
             "unchanged_since": unchanged,
-            "note": "按框架规则得出，不构成投资建议。" + ("" if (parts.get("team") or {}).get("ok") else "国家队没取到，总档位只用已经取到的信号。"),
+            "note": "" if (parts.get("team") or {}).get("ok") else "国家队没取到，总档位只用已经取到的信号。",
         },
         "money": money_card,
         "team": team_card,

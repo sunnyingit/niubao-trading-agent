@@ -303,6 +303,18 @@ class MoodNotesTest(unittest.TestCase):
         self.assertIsNone(_theme_view({"themes": []}))
         self.assertIn("主线大面", " ".join(_mood_notes(self.indexes(), {}, {}, {"last": last})))
 
+    def test_theme_persists_only_when_the_same_lead_stays_concentrated(self):
+        from app.services.market_page import _theme_persist
+
+        yesterday = {"themes": [{"name": "化学制品", "n": 20}, {"name": "软件开发", "n": 8}], "theme_share": 0.40, "theme_follow": 1.0, "follow": 0.5}
+        today = {"themes": [{"name": "化学制品", "n": 22}, {"name": "软件开发", "n": 8}], "theme_share": 0.43, "theme_follow": 3.0, "follow": 1.0}
+        self.assertEqual(_theme_persist([yesterday, today]), "近期主线在持续")
+        thin = {"themes": [{"name": "IT服务Ⅱ", "n": 11}, {"name": "软件开发", "n": 6}], "theme_share": 0.25, "theme_follow": -0.3, "follow": 0.2}
+        fresh = {"themes": [{"name": "化学制品", "n": 22}], "theme_share": 0.43, "theme_follow": 3.0, "follow": 1.0}
+        self.assertEqual(_theme_persist([thin, fresh]), "近期主线没持续，一日游概率大")
+        self.assertIsNone(_theme_persist([today]))
+        self.assertIsNone(_theme_persist([thin, thin]))
+
 
 if __name__ == "__main__":
     unittest.main()

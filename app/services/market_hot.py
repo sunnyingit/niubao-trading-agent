@@ -451,6 +451,7 @@ def observe_bits(codes: list[str]) -> dict:
             uniq.append(code)
     uniq = uniq[:40]
     stats = {code: bits for code, bits in tape._parallel(uniq, lambda code: _watch_bits(code, get_bars, get_flow_daily, stock_of))}
+    _stamp_mv(stats)
     return {"bits": stats}
 
 
@@ -472,20 +473,119 @@ def observe(today: date | None = None) -> dict:
         if code and code not in codes:
             codes.append(code)
     stats = {code: bits for code, bits in tape._parallel(codes, lambda code: _watch_bits(code, get_bars, get_flow_daily, stock_of))}
+    _stamp_mv(stats)
     return {
         "hold": [_watch_hold(row, stats.get(row.get("ts_code") or "") or {}) for row in held],
         "want": [_watch_want(row, stats.get(row.get("ts_code") or "") or {}) for row in wishes],
     }
 
 
+def _hk_secid(code: str) -> str:
+    return "116." + str(code).split(".")[0].zfill(5)
+
+
+def _hk_watch_bits(code: str) -> dict:
+    """港股没有东财 A 股资金流。日线、连涨连跌和超大单加大单，改用东财港股行情。"""
+    from app.services.market_overseas import _http_json, _tencent_kline
+    from app.tools import cache
+
+    empty = {"flow1": None, "flow3": None, "flow5": None, "amount": None, "turn": None, "ret5": None, "price": None, "pct": None, "pct3": None, "up_days": None, "down_days": None, "mv": None}
+    key = f"watch:hk:v6:{code}"
+    cached = cache.get(key)
+    if isinstance(cached, dict):
+        return cached
+    secid = _hk_secid(code)
+    mv = None
+    for host in ("https://push2.eastmoney.com", "https://82.push2.eastmoney.com"):
+        try:
+            quote = _http_json(f"{host}/api/qt/stock/get?secid={secid}&fields=f116,f117", timeout=8)
+            body = (quote or {}).get("data") or {}
+            yuan = body.get("f117") if body.get("f117") not in (None, "-") else body.get("f116")
+            if yuan not in (None, "-", ""):
+                mv = round(float(yuan) / 1e8, 1)
+                break
+        except Exception:
+            continue
+    closes: list[tuple[str, float]] = []
+    pct = None
+    for item in _tencent_kline(secid, "day", 30):
+        price = item.get("c")
+        if price:
+            closes.append((str(item.get("d") or ""), float(price)))
+    if len(closes) >= 2 and closes[-2][1]:
+        pct = round((closes[-1][1] / closes[-2][1] - 1) * 100, 2)
+    pct3 = None
+    if len(closes) >= 4 and closes[-4][1]:
+        pct3 = round((closes[-1][1] / closes[-4][1] - 1) * 100, 2)
+    up_days = market_sector.up_days(closes) if len(closes) >= 2 else None
+    down_days = market_sector.down_days(closes) if len(closes) >= 2 else None
+    nets: list[float] = []
+    hosts = (
+        "https://82.push2his.eastmoney.com",
+        "https://push2his.eastmoney.com",
+        "https://push2.eastmoney.com",
+    )
+    for host in hosts:
+        url = (
+            host + "/api/qt/stock/fflow/daykline/get"
+            f"?lmt=6&klt=101&secid={secid}&fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63"
+        )
+        try:
+            flow = _http_json(url, timeout=8)
+            parsed: list[float] = []
+            for line in ((flow or {}).get("data") or {}).get("klines") or []:
+                parts = str(line).split(",")
+                if len(parts) < 6:
+                    continue
+                parsed.append((float(parts[4]) + float(parts[5])) / 1e8)
+            if len(parsed) > len(nets):
+                nets = parsed
+            if len(nets) >= 5:
+                break
+        except Exception:
+            continue
+    out = {
+        "flow1": round(nets[-1], 2) if nets else None,
+        "flow3": round(sum(nets[-3:]), 2) if len(nets) >= 3 else None,
+        "flow5": round(sum(nets[-5:]), 2) if len(nets) >= 5 else None,
+        "amount": None, "turn": None, "ret5": None,
+        "price": closes[-1][1] if closes else None,
+        "pct": pct, "pct3": pct3,
+        "up_days": up_days, "down_days": down_days, "mv": mv,
+    }
+    if out["price"] is not None and out["flow5"] is not None:
+        cache.set(key, out, 10 * 60)
+    return out if out["price"] is not None or out["flow1"] is not None else empty
+
+
+def _stamp_mv(stats: dict) -> None:
+    """流通市值，和热门股票同一份当日表，单位亿元。"""
+    if not stats:
+        return
+    try:
+        days = tape.open_dates(datetime.now(_ZONE).date(), 3)
+        mvs = market_sector._circ_mv_map(days[-1] if days else "")
+    except Exception:
+        return
+    for code, bits in stats.items():
+        mv = mvs.get(code)
+        if mv is not None and bits.get("mv") is None:
+            bits["mv"] = round(float(mv), 1)
+
+
 def _watch_bits(code, get_bars, get_flow_daily, stock_of) -> tuple[str, dict]:
-    empty = {"flow1": None, "flow3": None, "amount": None, "turn": None, "ret5": None, "price": None, "pct": None}
+    if str(code).upper().endswith(".HK"):
+        return code, _hk_watch_bits(code)
+    empty = {"flow1": None, "flow3": None, "flow5": None, "amount": None, "turn": None, "ret5": None, "price": None, "pct": None, "pct3": None, "up_days": None, "down_days": None, "mv": None}
     try:
         stock = stock_of({"ts_code": code, "name": code})
-        bars = (get_bars(stock, 8).get("items") or [])
-        flows = (get_flow_daily(stock, 5).get("items") or [])
+        bars = (get_bars(stock, 30).get("items") or [])
     except Exception:
         return code, empty
+    try:
+        flows = (get_flow_daily(stock, 5).get("items") or [])
+    except Exception:
+        flows = []
     last = bars[-1] if bars else {}
     price = tape.num(last.get("close"))
     pct = tape.num(last.get("pct_chg"))
@@ -496,15 +596,27 @@ def _watch_bits(code, get_bars, get_flow_daily, stock_of) -> tuple[str, dict]:
     ret5 = None
     if len(closes) >= 6 and closes[-6]:
         ret5 = round((closes[-1] / closes[-6] - 1) * 100, 2)
+    pct3 = None
+    if len(closes) >= 4 and closes[-4]:
+        pct3 = round((closes[-1] / closes[-4] - 1) * 100, 2)
+    pairs = []
+    for row in bars:
+        px = tape.num(row.get("close"))
+        if px:
+            pairs.append((str(row.get("trade_date") or row.get("date") or len(pairs)), px))
+    up_days = market_sector.up_days(pairs) if len(pairs) >= 2 else None
+    down_days = market_sector.down_days(pairs) if len(pairs) >= 2 else None
     nets = [tape.num(row.get("net_amount")) for row in flows]
     nets = [value for value in nets if value is not None]
     flow1 = round(nets[-1] / 10000.0, 2) if nets else None
     flow3 = round(sum(nets[-3:]) / 10000.0, 2) if len(nets) >= 3 else None
+    flow5 = round(sum(nets[-5:]) / 10000.0, 2) if len(nets) >= 5 else None
     return code, {
-        "flow1": flow1, "flow3": flow3,
+        "flow1": flow1, "flow3": flow3, "flow5": flow5,
         "amount": None if amount is None else round(amount / 100000.0, 2),
         "turn": None if turn is None else round(turn, 2),
-        "ret5": ret5, "price": price, "pct": pct,
+        "ret5": ret5, "price": price, "pct": pct, "pct3": pct3,
+        "up_days": up_days, "down_days": down_days, "mv": None,
     }
 
 
@@ -521,9 +633,14 @@ def _watch_base(row: dict, bits: dict) -> dict:
         "pct": pct,
         "flow1": bits.get("flow1"),
         "flow3": bits.get("flow3"),
+        "flow5": bits.get("flow5"),
         "amount": bits.get("amount"),
         "turn": bits.get("turn"),
         "ret5": bits.get("ret5"),
+        "pct3": bits.get("pct3"),
+        "up_days": bits.get("up_days"),
+        "down_days": bits.get("down_days"),
+        "mv": bits.get("mv"),
     }
 
 

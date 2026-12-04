@@ -376,6 +376,23 @@ def watchlist_remove(ts_code: str):
     return jsonify({"status": "ok", "ts_code": code})
 
 
+@bp.route("/stocks/names", methods=["GET"])
+def stock_names():
+    """问答里把股票名点成走势用。只回名称和代码，列表有缓存。"""
+    from app.tools.stock import _hk_stocks, _listed_stocks
+
+    items = []
+    try:
+        items.extend([row["name"], row["ts_code"]] for row in _listed_stocks())
+    except Exception as exc:
+        return jsonify({"status": "error", "error": str(exc)}), 500
+    try:
+        items.extend([row["name"], row["ts_code"]] for row in _hk_stocks())
+    except Exception:
+        pass
+    return jsonify({"status": "ok", "items": items})
+
+
 @bp.route("/stocks/search", methods=["GET"])
 def stocks_search():
     """搜索框：按名称或代码找股票，标出哪些已经在自选里。"""
