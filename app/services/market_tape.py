@@ -755,7 +755,11 @@ def format_margin(rows: list[dict], turnover: float | None = None) -> dict:
             value = _num(row.get(key))
             if value is not None:
                 slot[key] += value
-    days = sorted(day for day, slot in by_day.items() if len(slot["ex"]) >= 2 or not slot["ex"])
+    # 北交所余额很小。只来了沪市+北交所时不能当成全市场，否则余额会腰斩。
+    days = sorted(
+        day for day, slot in by_day.items()
+        if not slot["ex"] or {"SSE", "SZSE"} <= slot["ex"]
+    )
     if len(days) < 6:
         return _body([], "没有取到全市场两融")
     latest = by_day[days[-1]]

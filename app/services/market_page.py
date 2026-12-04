@@ -1149,6 +1149,18 @@ def _sector_rising_ok(row: dict, enter: float) -> bool:
     return hot and not_down
 
 
+def _sector_burst_ok(row: dict) -> bool:
+    """当天爆发：今天自己至少涨 2%，当天资金净流入，而且当天的钱比这个板块平时更进。"""
+    ret = row.get("ret1")
+    if ret is None or float(ret) < 0.02:
+        return False
+    last = row.get("flow_day")
+    if last is None or float(last) <= 0:
+        return False
+    mz = row.get("money_z1")
+    return mz is not None and float(mz) >= 1.0
+
+
 def _sector_exiting_ok(row: dict) -> bool:
     """在出的最近一天：资金净额为负，且收盘低于前一天。"""
     last = row.get("flow_day")
@@ -1160,8 +1172,10 @@ def _sector_exiting_ok(row: dict) -> bool:
 
 def _sector_boards(rows: list[dict]) -> dict:
     """在攻 / 在出（钱），以及涨 / 跌（自身近窗涨跌）。不凑数补候补。"""
-    rising, exiting, up, down = [], [], [], []
+    rising, exiting, up, down, burst = [], [], [], [], []
     for row in rows:
+        if _sector_burst_ok(row):
+            burst.append(row)
         mz = row.get("money_z")
         if mz is not None:
             enter = _money_enter_of(row)
@@ -1182,10 +1196,12 @@ def _sector_boards(rows: list[dict]) -> dict:
         -int(row.get("up_days") or 0),
     ))
     exiting.sort(key=lambda row: float(row["money_z"]))
+    burst.sort(key=lambda row: -float(row["ret1"]))
     up.sort(key=lambda row: -float(row["ret5"]))
     down.sort(key=lambda row: float(row["ret5"]))
     return {
         "rising": [_sector_board_item(row) for row in rising[:BOARD_CAP]],
+        "burst": [_sector_board_item(row) for row in burst[:BOARD_CAP]],
         "exiting": [_sector_board_item(row) for row in exiting[:BOARD_CAP]],
         "up": [_sector_board_item(row) for row in up[:BOARD_CAP]],
         "down": [_sector_board_item(row) for row in down[:BOARD_CAP]],

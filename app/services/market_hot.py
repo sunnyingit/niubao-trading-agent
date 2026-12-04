@@ -5,6 +5,7 @@
 - 大单：近 2 个交易日，超大单净额 + 大单净额。单位万元，对外写成亿元
 - 加速：今天的超大单 + 大单 + 中单，比前两个交易日的每天平均还多，或还少
 - 连板加速：2 板及以上，今天的超大单加大单比前两个交易日的每天平均还多，或还少。不含北交所、ST
+- V 型：前 3 个交易日每天收跌且累计至少跌 3%，当天至少涨 3%，成交额至少是这 3 天日均的 1.5 倍且不低于 1 亿元，当天超大单加大单净买进。不含北交所、ST
 """
 
 from __future__ import annotations
@@ -16,19 +17,24 @@ from app.services import market_sector, market_tape as tape
 
 _ZONE = ZoneInfo("Asia/Shanghai")
 _TOP = 12
+_VEE_DROP = 3.0       # 前 3 日累计跌幅至少这么多（百分点）
+_VEE_BOUNCE = 3.0     # 当天涨幅至少这么多（百分点）
+_VEE_VOL = 1.5        # 当天成交额至少是前 3 日日均的这么多倍
+_VEE_AMOUNT = 100_000 # 当天成交额下限，tushare daily.amount 单位是千元，10 万千元 = 1 亿元
 _FLOW_FIELDS = "trade_date,ts_code,name,pct_change,close,buy_elg_amount,buy_lg_amount,buy_md_amount"
 
 
 def card(today: date | None = None, sectors: list[str] | None = None) -> dict:
     day = today or datetime.now(_ZONE).date()
     book, days = _book(day)
-    leaders, lead_note = _leaders(day, sectors)
+    leaders, lead_note, leaders_state = _leaders(day, sectors)
     inflow, outflow = _rank(book, days)
     accel_in, accel_out = _accel(book, days)
+    vee = _vee(book, days)
     boards, board_day = _boards(day)
     board_in, board_out = _board_accel(boards, book, days, board_day)
     mvs = market_sector._circ_mv_map(days[-1]) if days else {}
-    rows = leaders + inflow + outflow + accel_in + accel_out + board_in + board_out
+    rows = leaders + inflow + outflow + accel_in + accel_out + vee + board_in + board_out
     _fill_sectors(rows)
     _fill_streaks(rows)
     for row in rows:
@@ -39,18 +45,23 @@ def card(today: date | None = None, sectors: list[str] | None = None) -> dict:
         "flow_days": [tape._iso(item) for item in days[-2:]],
         "leaders": leaders,
         "lead_note": lead_note,
+        "leaders_state": leaders_state,
         "inflow": inflow,
         "outflow": outflow,
         "accel_in": accel_in,
         "accel_out": accel_out,
+        "vee": vee,
         "board_in": board_in,
         "board_out": board_out,
         "note": "大单榜的资金是超大单净额加大单净额。加速入和加速出再把中单净额加进去。都按 1、3、5 个交易日累加，单位亿元。股价近 1 日是当天涨跌，近 3 日是收盘价相对 3 个交易日前。大单榜仍按近 2 日超大单加大单排序。",
     }
 
 
-def _leaders(day: date, names: list[str] | None = None) -> tuple[list[dict], str]:
-    """names 是板块卡上正在展示的在攻名单。不传才自己现算，避免和左边对不上。"""
+def _leaders(day: date, names: list[str] | None = None) -> tuple[list[dict], str, str]:
+    """names 是板块卡上正在展示的在攻名单。不传才自己现算，避免和左边对不上。
+
+    第三项是状态：empty 今天没有在攻；missing 有板块但股票没取到；ok 取到了。
+    """
     from app.services.market_page import _sector_boards, _sector_rows, bundle
 
     if names is None:
@@ -59,33 +70,41 @@ def _leaders(day: date, names: list[str] | None = None) -> tuple[list[dict], str
         names = [str(row.get("name") or "") for row in rising]
     picks = [{"name": name} for name in names if name and market_sector._meta(name)]
     if not picks:
-        return [], "今天没有在攻的板块"
+        return [], "今天没有在攻的板块", "empty"
 
-    def one(pick: dict) -> list[dict]:
-        meta = market_sector._meta(pick["name"])
-        if not meta:
-            return []
-        trade_day, board, members = market_sector._board_members(meta, day)
-        leaders = market_sector._leaders(members, trade_day, limit=2)
-        gainers = market_sector._gainers(board, members, trade_day, limit=2)
-        rows = [_hot_head(head, pick["name"]) for head in leaders]
-        seen = {row["ts_code"] for row in rows if row.get("ts_code")}
-        for head in gainers:
-            code = head.get("ts_code") or ""
-            if code and code in seen:
-                for row in rows:
-                    if row.get("ts_code") == code and "领涨" not in row["role"]:
-                        row["role"] = (row["role"] + " · 领涨") if row["role"] else "领涨"
-                continue
-            if code:
-                seen.add(code)
-            item = _hot_head(head, pick["name"])
-            item["role"] = "领涨"
-            rows.append(item)
-        return [row for row in rows if row.get("name")]
+    def one(pick: dict) -> list[dict] | None:
+        try:
+            meta = market_sector._meta(pick["name"])
+            if not meta:
+                return []
+            trade_day, board, members = market_sector._board_members(meta, day)
+            leaders = market_sector._leaders(members, trade_day, limit=2)
+            gainers = market_sector._gainers(board, members, trade_day, limit=2)
+            rows = [_hot_head(head, pick["name"]) for head in leaders]
+            seen = {row["ts_code"] for row in rows if row.get("ts_code")}
+            for head in gainers:
+                code = head.get("ts_code") or ""
+                if code and code in seen:
+                    for row in rows:
+                        if row.get("ts_code") == code and "领涨" not in row["role"]:
+                            row["role"] = (row["role"] + " · 领涨") if row["role"] else "领涨"
+                    continue
+                if code:
+                    seen.add(code)
+                item = _hot_head(head, pick["name"])
+                item["role"] = "领涨"
+                rows.append(item)
+            return [row for row in rows if row.get("name")]
+        except Exception:
+            return None
 
-    rows = [row for batch in tape._parallel(picks, one) for row in (batch or [])]
-    return rows, "在攻的每个板块，流通市值最大的两只，再加上当天领涨的两只"
+    batches = tape._parallel(picks, one)
+    if any(batch is None for batch in batches) and not any(batch for batch in batches):
+        return [], "龙头名单没有取到", "missing"
+    rows = [row for batch in batches for row in (batch or [])]
+    if not rows:
+        return [], "龙头名单没有取到", "missing"
+    return rows, "在攻的每个板块，流通市值最大的两只，再加上当天领涨的两只", "ok"
 
 
 def _hot_head(head: dict, sector: str) -> dict:
@@ -179,6 +198,73 @@ def _accel(book: dict, days: list[str]) -> tuple[list[dict], list[dict]]:
         [_flow_item(code, net, info, "wide") for code, net, info in faster_in[:_TOP]],
         [_flow_item(code, net, info, "wide") for code, net, info in faster_out[:_TOP]],
     )
+
+
+def _vee(book: dict, days: list[str]) -> list[dict]:
+    """前 3 日连跌、当天放量拉起。成交额不够时整榜为空，不让热门卡失败。"""
+    if len(days) < 4:
+        return []
+    today = days[-1]
+    prev = days[-4:-1]
+    picked = []
+    for code, slot in book.items():
+        if today not in slot or any(day not in slot for day in prev):
+            continue
+        pcts = [slot[day].get("pct") for day in prev]
+        bounce = slot[today].get("pct")
+        if any(pct is None or pct >= 0 for pct in pcts):
+            continue
+        if sum(pcts) > -_VEE_DROP:
+            continue
+        if bounce is None or bounce < _VEE_BOUNCE:
+            continue
+        if float(slot[today].get("net") or 0) <= 0:
+            continue
+        picked.append(code)
+    if not picked:
+        return []
+    amounts = _amounts(prev + [today])
+    rows = []
+    for code in picked:
+        today_amt = (amounts.get(today) or {}).get(code)
+        prev_amts = [(amounts.get(day) or {}).get(code) for day in prev]
+        if today_amt is None or any(amt is None or amt <= 0 for amt in prev_amts):
+            continue
+        if today_amt < _VEE_AMOUNT:
+            continue
+        avg = sum(prev_amts) / len(prev_amts)
+        if today_amt < _VEE_VOL * avg:
+            continue
+        info = book[code][today]
+        item = _flow_item(code, info["net"], info)
+        item["vol_x"] = round(today_amt / avg, 1)
+        rows.append(item)
+    rows.sort(key=lambda item: -(item.get("pct") if item.get("pct") is not None else -999))
+    return rows[:_TOP]
+
+
+def _amounts(days: list[str]) -> dict[str, dict[str, float]]:
+    loaded = tape._parallel(days, _amount_day)
+    out = {}
+    for day, rows in zip(days, loaded):
+        table = {}
+        for row in rows or []:
+            code = str(row.get("ts_code") or "").strip()
+            amt = tape.num(row.get("amount"))
+            if code and amt is not None:
+                table[code] = float(amt)
+        out[day] = table
+    return out
+
+
+def _amount_day(trade_date: str) -> list:
+    try:
+        return tape.cached(
+            f"dailyamt:{trade_date}",
+            lambda d=trade_date: tape.pro().daily(trade_date=d, fields="ts_code,amount"),
+        ) or []
+    except Exception:
+        return []
 
 
 def _fill_streaks(rows: list[dict]) -> None:

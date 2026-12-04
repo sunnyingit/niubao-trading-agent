@@ -85,6 +85,21 @@ class MarketTapeRuleTest(unittest.TestCase):
         self.assertEqual(body["metrics"]["label"], "持平")
         self.assertEqual(body["metrics"]["baseline"], "不足")
 
+    def test_margin_waits_for_both_main_exchanges(self):
+        rows = []
+        for day in ("20261201", "20261202"):
+            rows.append({"trade_date": day, "rzye": 100e8, "rzmre": 1e8, "rzche": 1e8, "exchange_id": "SSE"})
+            rows.append({"trade_date": day, "rzye": 100e8, "rzmre": 1e8, "rzche": 1e8, "exchange_id": "SZSE"})
+            rows.append({"trade_date": day, "rzye": 1e8, "rzmre": 0, "rzche": 0, "exchange_id": "BSE"})
+        for extra in ("20261126", "20261127", "20261128", "20261130"):
+            rows.append({"trade_date": extra, "rzye": 100e8, "rzmre": 1e8, "rzche": 1e8, "exchange_id": "SSE"})
+            rows.append({"trade_date": extra, "rzye": 100e8, "rzmre": 1e8, "rzche": 1e8, "exchange_id": "SZSE"})
+        rows.append({"trade_date": "20261203", "rzye": 100e8, "rzmre": 1e8, "rzche": 1e8, "exchange_id": "SSE"})
+        rows.append({"trade_date": "20261203", "rzye": 1e8, "rzmre": 0, "rzche": 0, "exchange_id": "BSE"})
+        body = format_margin(rows)
+        self.assertEqual(body["metrics"]["date"], "2026-12-02")
+        self.assertAlmostEqual(body["metrics"]["balance"], 201)
+
     def test_south_does_not_call_the_level_a_daily_flow(self):
         hsgt = [{"trade_date": f"2026110{i}", "south_money": 55000 + i} for i in range(1, 7)]
         ggt = [{"trade_date": "20261106", "buy_amount": 375.75, "sell_amount": 226.61}]
