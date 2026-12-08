@@ -9,7 +9,7 @@ from typing import Any
 
 from app.services import market_page
 
-PARTS = ("fund", "team", "sector", "mood", "cal", "macro", "topflow", "limits")
+PARTS = ("fund", "team", "sector", "mood", "cal", "macro", "topflow", "limits", "hot")
 
 
 def build_detail(stock: Any | None = None) -> dict:
@@ -81,8 +81,17 @@ def build_reply(part: str, **kwargs) -> dict:
         )
     if part == "limits":
         return reply_limits()
+    if part == "hot":
+        return reply_hot()
     tab = market_page.build_tab(part)
-    return slim_tab(part, tab if isinstance(tab, dict) else {})
+    out = slim_tab(part, tab if isinstance(tab, dict) else {})
+    if part == "fund":
+        _merge_extra(out, *fund_card_extra())
+    elif part == "team":
+        _merge_extra(out, *team_pane_extra())
+    elif part == "sector":
+        _merge_extra(out, *sector_board_extra(tab if isinstance(tab, dict) else {}))
+    return out
 
 
 def project_facts(summary: dict) -> list[dict]:
@@ -223,6 +232,7 @@ _PART_TITLE = {
     "macro": "宏观",
     "topflow": "个股资金榜",
     "limits": "涨停跌停",
+    "hot": "热门股票",
 }
 
 
@@ -471,3 +481,242 @@ def _slim_macro(tab: dict) -> tuple[list, list, str]:
         blocks.append({"title": title, "value": value})
         facts.append(_fact(f"mk.macro.{len(facts)}", title or "宏观项", "宏观", line))
     return facts, blocks, "；".join(f["text"] for f in facts[:8])
+
+
+def _merge_extra(out: dict, facts: list[dict], extra: str) -> None:
+    if facts:
+        out.setdefault("facts", []).extend(facts)
+    extra = (extra or "").strip()
+    if not extra:
+        return
+    prev = str(out.get("text") or "").strip("；")
+    out["text"] = "；".join(bit for bit in (prev, extra) if bit)
+
+
+def fund_card_extra() -> tuple[list[dict], str]:
+    """补宽基份额的 1/5/20/60 日和半年变化。分组净申购仍在原来的资金摘要里。"""
+    try:
+        card = market_page.funds_card()
+    except Exception:
+        return [], ""
+    metrics = ((card.get("etf") or {}).get("metrics") or {}) if isinstance(card, dict) else {}
+    line = _etf_window_line(metrics)
+    if not line:
+        return [], ""
+    return [_fact("mk.fund.etf_windows", "宽基份额变化", "市场资金", line)], line
+
+
+def _etf_window_line(metrics: dict) -> str:
+    if not isinstance(metrics, dict):
+        return ""
+    windows = metrics.get("windows") or {}
+    bits = []
+    for key, label in ((1, "1日"), (5, "5日"), (20, "20日"), (60, "60日"), (120, "半年")):
+        value = windows.get(key, windows.get(str(key)))
+        text = _signed_pct(value)
+        if text:
+            bits.append(f"{label} {text}")
+    total = metrics.get("total")
+    head = ""
+    if isinstance(total, (int, float)):
+        head = f"宽基合计份额 {float(total):.0f} 亿份"
+    day = metrics.get("day_change")
+    if isinstance(day, (int, float)):
+        head = (head + "，" if head else "") + "最近一天净申购 " + _signed_num(day, 1) + " 亿份"
+    if not head and not bits:
+        return ""
+    tail = "份额变化 " + "、".join(bits) if bits else ""
+    return "，".join(bit for bit in (head, tail) if bit) + "。这是份额变化，不是申购公告金额。"
+
+
+def team_pane_extra() -> tuple[list[dict], str]:
+    """补国家队页上的档位、当日宽基净申购和各窗口偏离。没取到就不编金额。"""
+    try:
+        pane = market_page.team_pane()
+    except Exception:
+        return [], ""
+    metrics = (pane.get("metrics") or {}) if isinstance(pane, dict) else {}
+    label = str(metrics.get("label") or "")
+    note = str(metrics.get("note") or "")
+    latest = str(metrics.get("latest_date") or "")
+    bits = [bit for bit in (latest, label, note) if bit]
+    today = metrics.get("today")
+    if isinstance(today, (int, float)):
+        bits.append("宽基当天净申购合计 " + _signed_num(today, 1) + " 亿元（份额变化×收盘价，不是汇金公告金额）")
+    elif label in ("没取到", ""):
+        bits.append("当日净申购没取到")
+    windows = metrics.get("windows") or {}
+    scores = []
+    for key, name in ((1, "1日"), (3, "3日"), (5, "5日"), (30, "30日"), (60, "60日")):
+        value = windows.get(key, windows.get(str(key)))
+        if isinstance(value, (int, float)):
+            scores.append(f"{name} {_signed_num(value, 2)}")
+    if scores:
+        bits.append("相对平时的偏离 " + "、".join(scores))
+    line = "，".join(bits)
+    if not line:
+        return [], ""
+    line += "。只看宽基 ETF 份额，次日才到；二级市场直接买的看不到。"
+    return [_fact("mk.team.pane", "国家队份额", "国家队", line)], line
+
+
+_SECTOR_LISTS = (
+    ("rising", "在攻"),
+    ("burst", "当天爆发"),
+    ("exiting", "在出"),
+    ("down", "在跌"),
+)
+
+
+def sector_board_extra(tab: dict) -> tuple[list[dict], str]:
+    """在攻、当天爆发、在出、在跌、值得看，带上资金、热度和近窗涨跌。"""
+    if not isinstance(tab, dict):
+        return [], ""
+    days = int(tab.get("conclusion_days") or 2)
+    boards = tab.get("boards") if isinstance(tab.get("boards"), dict) else {}
+    facts = []
+    lines = []
+    for key, label in _SECTOR_LISTS:
+        rows = [row for row in (boards.get(key) or []) if isinstance(row, dict)]
+        line = _name_line(label, [_sector_bit(row, days) for row in rows[:8]])
+        facts.append(_fact(f"mk.sector.list.{key}", label, "市场板块", line))
+        lines.append(line)
+    picks = [row for row in (tab.get("picks") or []) if isinstance(row, dict)]
+    line = _name_line("值得看", [_sector_bit(row, days) for row in picks[:5]])
+    facts.append(_fact("mk.sector.list.picks", "值得看", "市场板块", line))
+    lines.append(line)
+    lines.append("和我相关要看持有和想买，这里没有账户，不列。")
+    return facts, "；".join(lines)
+
+
+def _sector_bit(row: dict, days: int) -> str:
+    bits = [str(row.get("name") or "")]
+    up = str(row.get("up_text") or "")
+    if up:
+        bits.append(up)
+    flow = str(row.get("flow_text") or "")
+    if flow and flow != "—":
+        bits.append("资金" + flow)
+    heat = str(row.get("heat_text") or "")
+    if heat:
+        bits.append(heat)
+    price = row.get("price_z")
+    if isinstance(price, (int, float)):
+        bits.append("相对" + _signed_num(price, 1))
+    ret = row.get("ret5")
+    if isinstance(ret, (int, float)):
+        bits.append(f"近{days}日" + _signed_pct(ret))
+    return " ".join(bit for bit in bits if bit)
+
+
+def reply_hot() -> dict:
+    """热门股票八个名单。在攻龙头跟板块卡上正在展示的在攻名单。"""
+    names: list[str] | None = None
+    try:
+        tab = market_page.build_tab("sector")
+        rising = ((tab.get("boards") or {}) if isinstance(tab, dict) else {}).get("rising") or []
+        names = [str(row.get("name") or "") for row in rising if isinstance(row, dict) and row.get("name")]
+    except Exception:
+        names = None
+    from app.services.market_hot import card
+
+    body = card(sectors=names) if names is not None else card()
+    return format_hot(body if isinstance(body, dict) else {})
+
+
+_HOT_LISTS = (
+    ("leaders", "在攻龙头"),
+    ("inflow", "大单入"),
+    ("outflow", "大单出"),
+    ("accel_in", "加速入"),
+    ("accel_out", "加速出"),
+    ("vee", "V型"),
+    ("board_in", "连板入"),
+    ("board_out", "连板出"),
+)
+
+
+def format_hot(body: dict) -> dict:
+    facts = []
+    lists = {}
+    lines = []
+    for key, label in _HOT_LISTS:
+        rows = [row for row in (body.get(key) or []) if isinstance(row, dict)][:12]
+        items = [_hot_item(row) for row in rows]
+        lists[key] = items
+        line = _name_line(label, [_hot_bit(item) for item in items[:8]])
+        if key == "leaders" and body.get("lead_note"):
+            line = str(body["lead_note"]) + "。" + line
+        facts.append(_fact(f"mk.hot.{key}", label, "热门股票", line))
+        lines.append(line)
+    note = str(body.get("note") or "大单是超大单加大单；加速再加中单。单位亿元。")
+    text = "；".join(lines)
+    if note:
+        text = text + "。" + note if text else note
+    return {
+        "part": "hot",
+        "dimension": "market",
+        "source": "market_hot",
+        "title": "热门股票",
+        "as_of": str(body.get("date") or ""),
+        "facts": facts,
+        "lists": lists,
+        "text": text,
+        "note": note,
+    }
+
+
+def _hot_item(row: dict) -> dict:
+    flow = row.get("flow") if isinstance(row.get("flow"), dict) else {}
+    return {
+        "name": str(row.get("name") or ""),
+        "ts_code": str(row.get("ts_code") or ""),
+        "sector": str(row.get("sector") or ""),
+        "role": str(row.get("role") or ""),
+        "flow": {str(n): flow.get(str(n), flow.get(n)) for n in (1, 3, 5)},
+        "pct1": row.get("pct1"),
+        "pct3": row.get("pct3"),
+    }
+
+
+def _hot_bit(item: dict) -> str:
+    name = item["name"] or item["ts_code"]
+    code = f"({item['ts_code']})" if item["ts_code"] else ""
+    bits = [name + code]
+    if item.get("role"):
+        bits.append(str(item["role"]))
+    if item.get("sector"):
+        bits.append(str(item["sector"]))
+    flow = item.get("flow") or {}
+    for n in (1, 3, 5):
+        value = flow.get(str(n))
+        if isinstance(value, (int, float)):
+            bits.append(f"{n}日" + _signed_num(value, 2) + "亿")
+    if isinstance(item.get("pct1"), (int, float)):
+        bits.append("近1日" + _signed_points(item["pct1"]))
+    if isinstance(item.get("pct3"), (int, float)):
+        bits.append("近3日" + _signed_points(item["pct3"]))
+    return " ".join(bits)
+
+
+def _name_line(label: str, bits: list[str]) -> str:
+    shown = [bit for bit in bits if bit]
+    if not shown:
+        return f"{label}：没有"
+    return f"{label}：" + "、".join(shown)
+
+
+def _signed_pct(value) -> str:
+    if not isinstance(value, (int, float)):
+        return ""
+    return f"{float(value) * 100:+.1f}%".replace("-", "−")
+
+
+def _signed_points(value) -> str:
+    if not isinstance(value, (int, float)):
+        return ""
+    return f"{float(value):+.2f}%".replace("-", "−")
+
+
+def _signed_num(value, digits: int) -> str:
+    return f"{float(value):+.{digits}f}".replace("-", "−")
