@@ -975,3 +975,41 @@ def dimension_reply(ts_code: str, dimension: str):
         yield send("done", {"dimension": dimension})
 
     return Response(generate(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@bp.route("/settings/tushare", methods=["GET"])
+def tushare_status():
+    """是否已配置 Tushare Token。不返回 Token 原文。"""
+    from app.tools import tushare_client
+
+    return jsonify(tushare_client.status())
+
+
+@bp.route("/settings/tushare", methods=["PUT"])
+def tushare_save():
+    """保存 Tushare Token 到本机 .env，并让当前服务立刻使用。"""
+    from app.tools import tushare_client
+
+    body = request.get_json(silent=True) or {}
+    token = body.get("token")
+    if token is None:
+        return jsonify({"error": "缺少 token"}), 400
+    try:
+        return jsonify(tushare_client.apply_token(str(token)))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        log.exception("save tushare token failed")
+        return jsonify({"error": "保存失败：" + str(exc)}), 500
+
+
+@bp.route("/settings/tushare/test", methods=["POST"])
+def tushare_test():
+    """用交易日历试一次。可以传一个还没保存的 Token。"""
+    from app.tools import tushare_client
+
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(tushare_client.test_token(str(body.get("token") or "")))
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 200

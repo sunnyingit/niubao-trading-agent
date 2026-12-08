@@ -209,4 +209,25 @@ def test_slim_tab_fund_from_sections():
 
 
 def test_parts_cover_market_tabs():
-    assert PARTS == ("fund", "team", "sector", "mood", "cal", "macro")
+    assert PARTS == ("fund", "team", "sector", "mood", "cal", "macro", "topflow", "limits")
+
+
+def test_format_limit_pool_names_up_and_down():
+    from app.services.market_detail import format_limit_pool
+
+    rows = [
+        {"ts_code": "300750.SZ", "name": "宁德时代", "limit": "U", "limit_times": 2, "pct_chg": 20},
+        {"ts_code": "600519.SH", "name": "贵州茅台", "limit": "U", "limit_times": 1, "pct_chg": 10},
+        {"ts_code": "000001.SZ", "name": "平安银行", "limit": "D", "limit_times": 1, "pct_chg": -10},
+        {"ts_code": "688001.SH", "name": "ST示例", "limit": "U", "limit_times": 3, "pct_chg": 20},
+        {"ts_code": "830001.BJ", "name": "北交样本", "limit": "U", "limit_times": 1, "pct_chg": 30},
+    ]
+    got = format_limit_pool(rows, "20261208")
+    assert got["as_of"] == "2026-12-08"
+    assert got["up_count"] == 2
+    assert got["down_count"] == 1
+    assert got["up"][0]["name"] == "宁德时代"
+    assert got["up"][0]["boards"] == 2
+    assert "平安银行(000001.SZ)" in got["text"]
+    assert "ST示例" not in got["text"]
+    assert "北交样本" not in got["text"]

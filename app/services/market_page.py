@@ -977,6 +977,39 @@ def _macro_card(parts: dict) -> dict:
 
 
 # ---------------------------------------------------------------- 日历
+def _unlock_with_names(unlock: dict) -> dict:
+    """解禁明细按代码补股票名。名单用已缓存的股票列表，缺了就仍显示代码。"""
+    days = unlock.get("by_day") if isinstance(unlock, dict) else None
+    if not days:
+        return unlock
+    try:
+        from app.tools.stock import _listed_stocks
+        book = _listed_stocks()
+    except Exception:
+        return unlock
+    names: dict[str, str] = {}
+    for row in book or []:
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        code = str(row.get("ts_code") or "")
+        symbol = str(row.get("symbol") or "")
+        if code:
+            names[code] = name
+        if symbol:
+            names[symbol] = name
+    named_days = []
+    for day in days:
+        items = []
+        for item in day.get("items") or []:
+            code = str(item.get("code") or "")
+            copied = dict(item)
+            copied["name"] = names.get(code) or names.get(code.split(".")[0], "")
+            items.append(copied)
+        named_days.append({**day, "items": items})
+    return {**unlock, "by_day": named_days}
+
+
 def _third_friday(year: int, month: int) -> date:
     first = date(year, month, 1)
     return first + timedelta(days=(4 - first.weekday()) % 7 + 14)
@@ -1012,7 +1045,7 @@ def _calendar_card(parts: dict, watch: list[dict], today: date) -> dict:
     dense = len(rows) >= 6
     return {
         "label": "事件偏密" if dense else "事件正常", "tone": "warn" if dense else "flat",
-        "rows": rows[:8], "mine_count": len(mine), "unlock": unlock,
+        "rows": rows[:8], "mine_count": len(mine), "unlock": _unlock_with_names(unlock),
         "scope": "解禁按股数，没按市值；交割日按每月第三个周五，遇休市顺延；只提示，不改档位",
         "date": today.isoformat(),
         "asof_note": "按今天日历筛未来两周事件，日期就是打开页面的当天",

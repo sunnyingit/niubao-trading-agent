@@ -28,12 +28,14 @@ class SelectOfficialTest(unittest.TestCase):
         ], now)
         self.assertEqual([row["title"] for row in foreign], ["央行今日开展10835亿元逆回购"])
         mixed = select_official(
-            [{"title": f"国家统计局稿件{i}", "time": "2026-11-30", "url": f"http://s{i}"} for i in range(6)]
-            + [{"title": "证监会就交易规则征求意见", "time": "2026-11-30", "url": "http://z"},
-               {"title": "央行开展逆回购操作", "time": "2026-11-30", "url": "http://y"}],
+            [{"title": f"国家统计局公布CPI同比{i}", "time": "2026-11-30", "url": f"http://s{i}"} for i in range(6)]
+            + [{"title": "证监会就退市规则征求意见", "time": "2026-11-30", "url": "http://z"},
+               {"title": "央行开展逆回购操作", "time": "2026-11-30", "url": "http://y"},
+               {"title": "证监会召开例行新闻发布会", "time": "2026-11-30", "url": "http://routine"}],
             now, limit=4,
         )
         self.assertEqual([row["source_name"] for row in mixed[:3]], ["证监会", "央行", "统计局"])
+        self.assertNotIn("证监会召开例行新闻发布会", [row["title"] for row in mixed])
 
 
 class HoldingNewsTest(unittest.TestCase):

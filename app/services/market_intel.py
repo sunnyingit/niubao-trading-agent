@@ -1,12 +1,13 @@
 """市场情报的另外两栏：官方公告、持仓股票公告。
 
-官方公告只留标题里点了名的证监会、交易所、央行、统计局，近 20 天。
-不走国家队那套「必须带增持/降准」的过滤。
+官方公告用「机构 + 主题」去搜，近 20 天。
+标题里要能认出证监会、交易所、央行或统计局，并且撞上钱、供给、交易规则或宏观数据里的一个词。
 持仓公告按当前用户手里的股票，到交易所公告里各取最近几条。
 """
 
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -20,11 +21,28 @@ _ORGS = (
     ("央行", ("央行", "中国人民银行", "人民银行")),
     ("统计局", ("统计局", "国家统计局")),
 )
-_QUERIES = ("证监会", "上交所", "深交所", "央行", "国家统计局")
+# 主题词。搜的时候配上最常发这类稿的机构；回购和停牌两个交易所都搜。
+_SEARCHES = (
+    ("央行", "降准"), ("央行", "降息"), ("央行", "MLF"), ("央行", "LPR"),
+    ("央行", "逆回购"), ("央行", "公开市场"), ("央行", "社融"), ("央行", "M1"), ("央行", "M2"),
+    ("证监会", "汇金"), ("证监会", "增持"), ("证监会", "平准"), ("证监会", "印花税"),
+    ("证监会", "减持"), ("证监会", "IPO"), ("证监会", "再融资"),
+    ("证监会", "融资融券"), ("证监会", "转融通"), ("证监会", "退市"),
+    ("证监会", "程序化"), ("证监会", "量化"),
+    ("上交所", "回购"), ("上交所", "停牌"),
+    ("深交所", "回购"), ("深交所", "停牌"),
+    ("国家统计局", "GDP"), ("国家统计局", "CPI"), ("国家统计局", "PPI"), ("国家统计局", "PMI"),
+)
+_TOPICS = tuple(dict.fromkeys(topic for _org, topic in _SEARCHES))
+_TOPIC_ASCII = re.compile(
+    "|".join(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])" for word in _TOPICS if word.isascii()),
+    re.IGNORECASE,
+)
 _FOREIGN_CB = ("欧洲央行", "日本央行", "英国央行", "澳洲央行", "加拿大央行", "俄罗斯央行", "土耳其央行", "新西兰央行")
 
 
 def _who(title: str) -> str:
+    title = title.replace("香港证监会", "").replace("香港交易所", "")
     if any(word in title for word in ("中国人民银行", "人民银行")):
         return "央行"
     if "央行" in title and not any(word in title for word in _FOREIGN_CB):
@@ -46,8 +64,17 @@ def _day(text: str | None) -> str:
     return raw
 
 
+def _topic(title: str) -> str:
+    """标题里撞上的主题词。英文缩写按整词认，避免 PMI 被当成 M1。"""
+    for word in _TOPICS:
+        if not word.isascii() and word in title:
+            return word
+    matched = _TOPIC_ASCII.search(title)
+    return matched.group(0).upper() if matched else ""
+
+
 def select_official(items: list[dict], now: datetime, days: int = _DAYS, limit: int = 8) -> list[dict]:
-    """留下近 days 天、标题里能认出官方机构的条目，新的在前，标题去重。"""
+    """留下近 days 天、标题里既有官方机构、又有主题词的条目。新的在前，标题去重。"""
     cutoff = now - timedelta(days=days)
     seen: set[str] = set()
     kept: list[dict] = []
@@ -55,7 +82,7 @@ def select_official(items: list[dict], now: datetime, days: int = _DAYS, limit: 
         title = str(row.get("title") or "").strip()
         who = _who(title)
         day = _day(row.get("time"))
-        if not title or not who or not day or title in seen:
+        if not title or not who or not _topic(title) or not day or title in seen:
             continue
         when = datetime.strptime(day, "%Y-%m-%d")
         if when < cutoff.replace(tzinfo=None) or when > (now.replace(tzinfo=None) + timedelta(days=1)):
@@ -95,12 +122,13 @@ def build_official(limit: int = 8, now: datetime | None = None) -> dict:
     now = now or datetime.now(_ZONE)
     pool: list[dict] = []
     errors: list[str] = []
+    queries = tuple(f"{org} {topic}" for org, topic in _SEARCHES)
 
     def one(keyword: str) -> list[dict]:
-        return fetch_search_news(keyword, 8)
+        return fetch_search_news(keyword, 6)
 
-    with ThreadPoolExecutor(max_workers=len(_QUERIES)) as pool_exec:
-        futures = [pool_exec.submit(one, keyword) for keyword in _QUERIES]
+    with ThreadPoolExecutor(max_workers=6) as pool_exec:
+        futures = [pool_exec.submit(one, keyword) for keyword in queries]
         for fut in as_completed(futures):
             try:
                 pool.extend(fut.result() or [])
@@ -109,7 +137,7 @@ def build_official(limit: int = 8, now: datetime | None = None) -> dict:
     items = select_official(pool, now, limit=limit)
     return {
         "status": "ok",
-        "note": "证监会、交易所、央行、统计局的标题，近 20 天。",
+        "note": "证监会、交易所、央行、统计局里，和钱、供给、交易规则或宏观数据有关的标题，近 20 天。",
         "count": len(items),
         "partial": bool(errors),
         "errors": errors,

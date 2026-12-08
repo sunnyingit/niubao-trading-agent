@@ -9,7 +9,7 @@ from typing import Any
 
 from app.services import market_page
 
-PARTS = ("fund", "team", "sector", "mood", "cal", "macro", "topflow")
+PARTS = ("fund", "team", "sector", "mood", "cal", "macro", "topflow", "limits")
 
 
 def build_detail(stock: Any | None = None) -> dict:
@@ -79,6 +79,8 @@ def build_reply(part: str, **kwargs) -> dict:
             side=str(kwargs.get("side") or "both"),
             limit=int(kwargs.get("limit") or 10),
         )
+    if part == "limits":
+        return reply_limits()
     tab = market_page.build_tab(part)
     return slim_tab(part, tab if isinstance(tab, dict) else {})
 
@@ -220,7 +222,115 @@ _PART_TITLE = {
     "cal": "日历",
     "macro": "宏观",
     "topflow": "个股资金榜",
+    "limits": "涨停跌停",
 }
+
+
+_LIMIT_SHOW = 40
+
+
+def reply_limits() -> dict:
+    """当天涨停、跌停名单。家数仍在情绪分片；这里只给股票。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.services import market_tape as tape
+
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    rows: list[dict] = []
+    as_of = ""
+    for trade_day in reversed(tape.open_dates(today, 6) or []):
+        got = tape.cached(
+            f"limit:{trade_day}",
+            lambda d=trade_day: tape.pro().limit_list_d(trade_date=d),
+        )
+        if got:
+            rows = list(got)
+            as_of = str(trade_day)
+            break
+    return format_limit_pool(rows, as_of)
+
+
+def format_limit_pool(rows: list[dict], as_of: str = "") -> dict:
+    from app.services import market_tape as tape
+
+    ups: list[dict] = []
+    downs: list[dict] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("ts_code") or "")
+        if tape.board_limit(code) is None:
+            continue
+        name = str(row.get("name") or "").strip() or code
+        if _is_st(name):
+            continue
+        kind = str(row.get("limit") or "")
+        times = tape.num(row.get("limit_times"))
+        item = {
+            "name": name,
+            "ts_code": code,
+            "boards": int(times or 1),
+            "pct": tape.num(row.get("pct_chg")),
+            "industry": str(row.get("industry") or ""),
+        }
+        if kind == "U":
+            ups.append(item)
+        elif kind == "D":
+            downs.append(item)
+    ups.sort(key=lambda item: (-item["boards"], item["name"]))
+    downs.sort(key=lambda item: (-item["boards"], item["name"]))
+    day = _iso_day(as_of)
+    up_text = _limit_line("涨停", ups)
+    down_text = _limit_line("跌停", downs)
+    facts = []
+    if ups:
+        facts.append(_fact("mk.limits.up", "涨停名单", "涨跌停", up_text))
+    if downs:
+        facts.append(_fact("mk.limits.down", "跌停名单", "涨跌停", down_text))
+    text = "；".join(bit for bit in (up_text, down_text) if bit) or "没有取到涨停跌停名单"
+    if day and (ups or downs):
+        text = f"{day} " + text
+    return {
+        "part": "limits",
+        "dimension": "market",
+        "source": "limit_list_d",
+        "title": "涨停跌停",
+        "as_of": day,
+        "up_count": len(ups),
+        "down_count": len(downs),
+        "up": ups,
+        "down": downs,
+        "facts": facts,
+        "text": text,
+        "note": "不含 ST、北交所。家数和情绪阶段看「好不好做」；这里是股票名单。不要编名单里没有的名字。",
+    }
+
+
+def _limit_line(kind: str, items: list[dict]) -> str:
+    if not items:
+        return f"{kind} 0 家"
+    shown = items[:_LIMIT_SHOW]
+    bits = []
+    for item in shown:
+        tag = f"{item['boards']}板" if item["boards"] > 1 else ""
+        bits.append(f"{item['name']}({item['ts_code']})" + (f" {tag}" if tag else ""))
+    head = f"{kind}共 {len(items)} 家"
+    if len(items) > len(shown):
+        head += f"，按连板列出前 {len(shown)}"
+    return head + "：" + "、".join(bits)
+
+
+def _iso_day(day: str) -> str:
+    text = str(day or "")
+    if len(text) == 8 and text.isdigit():
+        return f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    return text
+
+
+def _is_st(name: str) -> bool:
+    text = str(name or "").upper().replace(" ", "")
+    return text.startswith(("ST", "*ST", "ＳＴ", "＊ＳＴ"))
 
 
 def _fact(fid: str, label: str, group: str, text: str) -> dict:
