@@ -209,4 +209,67 @@ def test_slim_tab_fund_from_sections():
 
 
 def test_parts_cover_market_tabs():
-    assert PARTS == ("fund", "team", "sector", "mood", "cal", "macro")
+    assert PARTS == ("fund", "team", "sector", "mood", "cal", "macro", "topflow", "limits", "hot")
+
+
+def test_sector_board_extra_names_money_and_heat():
+    from app.services.market_detail import sector_board_extra
+
+    tab = {
+        "conclusion_days": 2,
+        "boards": {
+            "rising": [{
+                "name": "芯片", "up_text": "连涨 3 天", "flow_text": "+2.0亿",
+                "heat_text": "放量 1.01×", "price_z": -0.8, "ret5": -0.049,
+            }],
+            "burst": [], "exiting": [], "down": [],
+        },
+        "picks": [{"name": "电池", "flow_text": "+0.4亿", "ret5": 0.01}],
+    }
+    facts, text = sector_board_extra(tab)
+    assert any(item["id"] == "mk.sector.list.rising" for item in facts)
+    assert "芯片" in text and "+2.0亿" in text and "近2日−4.9%" in text
+    assert "值得看：电池" in text
+    assert "在出：没有" in text
+
+
+def test_format_hot_lists_eight_names():
+    from app.services.market_detail import format_hot
+
+    got = format_hot({
+        "date": "2026-12-07",
+        "lead_note": "在攻的每个板块先放市值最大的两只",
+        "leaders": [{
+            "name": "贵州茅台", "ts_code": "600519.SH", "sector": "食品饮料", "role": "龙头",
+            "flow": {"1": 11.12, "3": 7.47, "5": 1.31}, "pct1": 1.31, "pct3": 3.2,
+        }],
+        "inflow": [], "outflow": [], "accel_in": [], "accel_out": [],
+        "vee": [], "board_in": [], "board_out": [],
+        "note": "大单是超大单加大单。",
+    })
+    assert got["part"] == "hot"
+    assert "贵州茅台(600519.SH)" in got["text"]
+    assert "1日+11.12亿" in got["text"]
+    assert "大单入：没有" in got["text"]
+    assert got["lists"]["leaders"][0]["flow"]["1"] == 11.12
+
+
+def test_format_limit_pool_names_up_and_down():
+    from app.services.market_detail import format_limit_pool
+
+    rows = [
+        {"ts_code": "300750.SZ", "name": "宁德时代", "limit": "U", "limit_times": 2, "pct_chg": 20},
+        {"ts_code": "600519.SH", "name": "贵州茅台", "limit": "U", "limit_times": 1, "pct_chg": 10},
+        {"ts_code": "000001.SZ", "name": "平安银行", "limit": "D", "limit_times": 1, "pct_chg": -10},
+        {"ts_code": "688001.SH", "name": "ST示例", "limit": "U", "limit_times": 3, "pct_chg": 20},
+        {"ts_code": "830001.BJ", "name": "北交样本", "limit": "U", "limit_times": 1, "pct_chg": 30},
+    ]
+    got = format_limit_pool(rows, "20261208")
+    assert got["as_of"] == "2026-12-08"
+    assert got["up_count"] == 2
+    assert got["down_count"] == 1
+    assert got["up"][0]["name"] == "宁德时代"
+    assert got["up"][0]["boards"] == 2
+    assert "平安银行(000001.SZ)" in got["text"]
+    assert "ST示例" not in got["text"]
+    assert "北交样本" not in got["text"]

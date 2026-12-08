@@ -1,7 +1,7 @@
 """板块：钱、价、热度、杠杆放在一起看。
 
 覆盖申万 31 个一级行业，外加一组常看的东财题材：
-- 有合适 ETF 的主题：钱看日度「净流入÷前日规模」的 3 日累计 Modified Z-Score；价/热度取 ETF。
+- 有合适 ETF 的主题：钱看日度「净流入÷前日规模」的 2 日累计 Modified Z-Score；价/热度取 ETF。
 - 没有合适 ETF 的行业：价/热度用申万行业指数，钱用「主力净流入÷成交额」的同口径 Mz（门槛更严）；页面写明「估算」。
 - 题材（CPO / PCB 等）：价/热度用东财概念板指数，钱用概念主力净流入÷成交额的同口径 Mz；归入「题材」分组。
 - Mz 与全页一致：0.6745 × (累计 − n×M) / (MAD×√n)，M/MAD 取窗口前 60 个日度点。
@@ -17,10 +17,10 @@ from datetime import date
 from app.services import market_rules as rules
 from app.services import market_tape as tape
 
-WINDOWS = (1, 3, 5, 30, 60)
-CONCLUSION_DAYS = 3      # 钱 / 价 / 热 的结论窗口
+WINDOWS = (1, 2, 3, 5, 30, 60)
+CONCLUSION_DAYS = 2      # 钱 / 价 / 热 的结论窗口
 HISTORY = 60
-RS_DAYS = (3, 5, 20)
+RS_DAYS = (2, 3, 5, 20)
 LIST_SKIP = 20           # 新上市这么多交易日内不计钱
 PHASE_HISTORY = 12        # 回溯天数，供 2 日确认与刚启动/可能在退
 
@@ -291,12 +291,21 @@ def window_return(closes: list[tuple[str, float]], n: int) -> float | None:
 
 def up_days(closes: list[tuple[str, float]]) -> int:
     """连续收盘上涨天数：今天比昨天高算一天，严格大于才续上。"""
+    return _streak(closes, up=True)
+
+
+def down_days(closes: list[tuple[str, float]]) -> int:
+    """连续收盘下跌天数：今天比昨天低算一天，严格小于才续上。"""
+    return _streak(closes, up=False)
+
+
+def _streak(closes: list[tuple[str, float]], up: bool) -> int:
     prices = [price for _day, price in closes if price is not None]
     if len(prices) < 2:
         return 0
     streak = 0
     for index in range(len(prices) - 1, 0, -1):
-        if prices[index] > prices[index - 1]:
+        if (prices[index] > prices[index - 1]) if up else (prices[index] < prices[index - 1]):
             streak += 1
         else:
             break
@@ -413,6 +422,16 @@ def _slice_series(series: dict, end: int) -> dict:
             "listed": len(closes), "size": next((s for s in reversed(sizes) if s), series.get("size"))}
 
 
+def _money_z_n(series: dict, source: str, n: int) -> float | None:
+    """最近 n 日资金分数。n=1 用来看最近一天是不是比平时更进。"""
+    daily = [value for _day, value in series.get("daily") or []]
+    if source == "etf":
+        return money_score_etf(daily, series.get("sizes") or [], n=n, listed=series.get("listed"))
+    amount_map = {day: amount for day, amount in series.get("amounts") or []}
+    amounts = [amount_map.get(day) or 0.0 for day, _flow in series.get("daily") or []]
+    return money_score_base(daily, amounts, n=n)
+
+
 def _scores_at(series: dict, bench_closes: list[tuple[str, float]], bench_amounts: list[tuple[str, float]],
                source: str) -> tuple[float | None, float | None, float | None, float | None, float | None]:
     """返回 mz, price_z, 结论窗口超额, heat, rate。"""
@@ -456,7 +475,8 @@ def make_row(name: str, group: str, code: str, source: str, series: dict, bench_
             "ret5": None, "ret20": None, "ex5": None, "ex20": None, "heat": None, "position": None,
             "lever": lever_value, "lever_word": rules.lever_word(lever_value),
             "verdict": None, "phase": "没数据", "tone": "flat", "bucket": "flat", "why": "历史数据不够，判不了。",
-            "weather": "", "price_z": None, "up_days": up_days(series.get("closes") or []),
+            "weather": "", "price_z": None, "up_days": up_days(series.get("closes") or []), "down_days": down_days(series.get("closes") or []), "ret1": None,
+            "money_z1": None,
             "mz_hist": [], "price_z_hist": [],
             "started": False, "fading": False, "bucket_hist": [],
         }
@@ -490,10 +510,11 @@ def make_row(name: str, group: str, code: str, source: str, series: dict, bench_
     closes = series["closes"]
     ret = {n: window_return(closes, n) for n in RS_DAYS}
     size = series.get("size")
-    # ret5 / ex5 字段名沿用，值按结论窗口（当前 3 日）
+    # ret5 / ex5 字段名沿用，值按结论窗口（当前 2 日）
     return {
         "name": name, "group": group, "code": code, "source": source, "industry": l1,
         "flow": flow, "flow_rate": last.get("rate"), "size": size, "money_z": last.get("mz"),
+        "money_z1": _money_z_n(series, source, 1),
         "ret5": ret.get(CONCLUSION_DAYS, ret.get(5)), "ret20": ret.get(20),
         "ex5": last.get("ex5"), "ex20": (None if ret.get(20) is None or window_return(bench_closes, 20) is None
                                          else ret[20] - window_return(bench_closes, 20)),
@@ -502,6 +523,8 @@ def make_row(name: str, group: str, code: str, source: str, series: dict, bench_
         "why": last.get("why", ""), "weather": last.get("weather", ""), "meaning": last.get("meaning", ""),
         "price_z": last.get("price_z"),
         "up_days": up_days(closes),
+        "down_days": down_days(closes),
+        "ret1": window_return(closes, 1),
         "mz_hist": [row.get("mz") for row in confirmed[-6:]],
         "price_z_hist": [row.get("price_z") for row in confirmed[-6:]],
         "started": started, "fading": fading, "bucket_hist": [row["bucket"] for row in confirmed[-rules.PULSE_LOOKBACK - 1:]],
@@ -810,6 +833,46 @@ def _leaders(members: list[dict], day: str, limit: int = 3) -> list[dict]:
     return out
 
 
+def _chart_points(closes: list[tuple[str, float]], amounts: list[tuple[str, float]], bench_amounts: list[tuple[str, float]]) -> list[dict]:
+    """近一年：指数收盘、相对热度、成交额（亿元）。成交额原始单位是千元。"""
+    amount_of = dict(amounts)
+    bench = []
+    own = []
+    points = []
+    prev = None
+    for day, close in closes:
+        if day not in amount_of or not close:
+            continue
+        own.append((day, amount_of[day]))
+        bench_value = dict(bench_amounts).get(day)
+        if bench_value:
+            bench.append((day, bench_value))
+        heat = heat_relative(own, bench, recent=CONCLUSION_DAYS, base=HISTORY) if len(own) >= HISTORY + CONCLUSION_DAYS else None
+        points.append({
+            "date": tape._iso(day),
+            "close": round(float(close), 2),
+            "heat": None if heat is None else round(float(heat), 2),
+            "amount": round(float(amount_of[day]) / 1e5, 2),
+            "up": prev is None or close >= prev,
+        })
+        prev = close
+    return points[-240:]
+
+
+def _popup_prices(meta: dict, today: date) -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
+    if meta["source"] == "etf":
+        rows = tape.fund_bar_rows(meta["code"], today)
+        ordered = sorted([row for row in rows if tape.num(row.get("close"))], key=lambda row: tape.ymd(row.get("trade_date")))
+        closes = [(tape.ymd(row.get("trade_date")), tape.num(row.get("close"))) for row in ordered]
+        amounts = [(tape.ymd(row.get("trade_date")), tape.num(row.get("amount")) or 0.0) for row in ordered]
+        return closes, amounts
+    if meta["source"] == "industry":
+        series = _sw_series(today, meta["code"])
+    else:
+        series = _dc_series(today, meta["code"])
+    return series.get("closes") or [], series.get("amounts") or []
+
+
 def popup(name: str, today: date | None = None, row: dict | None = None) -> dict:
     """点击板块名时的弹框：钱/热度摘要、代表 ETF、领涨 / 龙头个股。"""
     today = today or date.today()
@@ -817,6 +880,9 @@ def popup(name: str, today: date | None = None, row: dict | None = None) -> dict
     if not meta:
         raise KeyError(name)
     row = row or {}
+    closes, amounts = _popup_prices(meta, today)
+    _bench_closes, bench_amounts = _bench(today)
+    chart = _chart_points(closes, amounts, bench_amounts)
     names = _fund_names(today)
     etfs = [{"code": code, "name": names.get(code) or code} for code in meta.get("etfs") or []]
     day, board, members = _board_members(meta, today)
@@ -835,8 +901,11 @@ def popup(name: str, today: date | None = None, row: dict | None = None) -> dict
         "money_z": row.get("money_z"),
         "price_z": row.get("price_z"),
         "heat": row.get("heat"),
+        "ret5": row.get("ret5"),
+        "position": row.get("position"),
         "flow": row.get("flow") if not isinstance(row.get("flow"), dict) else row.get("flow", {}).get(CONCLUSION_DAYS),
         "flow_rate": row.get("flow_rate"),
+        "chart": chart,
         "etfs": etfs,
         "gainers": gainers,
         "leaders": leaders,

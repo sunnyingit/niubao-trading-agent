@@ -155,10 +155,15 @@ def _window(windows: dict, n: int):
 
 
 def judge_turnover_votes(sides: dict, last_two: tuple[str, str]) -> str:
-    """1/3/5/30 日各有一档。30 日要和另外至少一档同向，最近两日也要同向。单独一天不改档。"""
+    """1/3/5 日里有两档偏热是活跃，三档都偏热是很活跃。冷清仍要 30 日和另一档同向，并且最近两天也冷。"""
     known = [sides.get(n) for n in (1, 3, 5, 30)]
     if not any(item and item != "没有" for item in known):
         return "没有"
+    hot = sum(1 for n in (1, 3, 5) if sides.get(n) == "活跃")
+    if hot >= 3:
+        return "很活跃"
+    if hot >= 2:
+        return "活跃"
 
     def agree(word: str) -> bool:
         if sides.get(30) != word:
@@ -169,8 +174,6 @@ def judge_turnover_votes(sides: dict, last_two: tuple[str, str]) -> str:
 
     if agree("冷清"):
         return "冷清"
-    if agree("活跃"):
-        return "活跃"
     return "正常"
 
 
@@ -195,16 +198,16 @@ def judge_etf_signal(mz_pulse, mz30, mz60, cum_pulse, sell_days: int, outflow_st
     return "基本没变"
 
 
-def judge_margin_signal(mz_pulse, mz30, mz60, enough: bool) -> str:
-    """3 日是主触发。样本不足时不判升也不判降。30 日没有数时可以判升/降，但不标加速下降。"""
+def judge_margin_signal(mz_pulse, mz5, mz60, enough: bool) -> str:
+    """3 日是主触发，5 日确认。样本不足时不判升也不判降。5 日没有数时可以判升/降，但不标加速下降。60 日不参与档位。"""
     if not enough or mz_pulse is None:
         return "持平"
-    rising_30 = mz30 is None or mz30 > MARGIN_SOFT
-    if mz_pulse < MARGIN_FAST and mz30 is not None and mz30 < MARGIN_SOFT:
+    rising_5 = mz5 is None or mz5 > MARGIN_SOFT
+    if mz_pulse < MARGIN_FAST and mz5 is not None and mz5 < MARGIN_SOFT:
         return "加速下降"
-    if mz_pulse < MARGIN_DOWN or (mz_pulse < MARGIN_SOFT and mz30 is not None and mz30 < MARGIN_DOWN):
+    if mz_pulse < MARGIN_DOWN or (mz_pulse < MARGIN_SOFT and mz5 is not None and mz5 < MARGIN_DOWN):
         return "在降"
-    if mz_pulse > MARGIN_UP and rising_30:
+    if mz_pulse > MARGIN_UP and rising_5:
         return "在升"
     return "持平"
 
@@ -410,16 +413,16 @@ def _judge_margin_book(days: list[str], by_day: dict) -> tuple[str, list[int], s
         _cum, mz, ok = _rate_z(rates, n)
         got[n] = (mz if ok else None, ok, _cum)
     mz_pulse, ok_pulse, cum_pulse = got[PULSE_DAYS][0], got[PULSE_DAYS][1], got[PULSE_DAYS][2]
-    mz30, ok30 = got[30][0], got[30][1]
+    mz5, ok5 = got[5][0], got[5][1]
     mz60, ok60 = got[60][0], got[60][1]
-    label = judge_margin_signal(mz_pulse if ok_pulse else None, mz30 if ok30 else None, mz60 if ok60 else None, ok_pulse)
+    label = judge_margin_signal(mz_pulse if ok_pulse else None, mz5 if ok5 else None, mz60 if ok60 else None, ok_pulse)
     reversal = bool(ok_pulse and len(rates) >= 2 and cum_pulse and rates[-1] and (cum_pulse > 0) != (rates[-1] > 0))
     net_pulse = sum(nets[-PULSE_DAYS:]) if len(nets) >= PULSE_DAYS else None
-    deep = bool(ok30 and mz30 is not None and mz30 < MARGIN_FAST and (not ok60 or mz60 is None or mz60 < MARGIN_FAST) and net_pulse is not None and net_pulse < 0)
+    deep = bool(ok5 and mz5 is not None and mz5 < MARGIN_FAST and (not ok60 or mz60 is None or mz60 < MARGIN_FAST) and net_pulse is not None and net_pulse < 0)
     if label == "加速下降":
-        votes = [PULSE_DAYS, 30]
+        votes = [PULSE_DAYS, 5]
     elif label in ("在降", "在升"):
-        votes = [PULSE_DAYS] + ([30] if ok30 else [])
+        votes = [PULSE_DAYS] + ([5] if ok5 else [])
     else:
         votes = []
     marks = []
@@ -428,6 +431,71 @@ def _judge_margin_book(days: list[str], by_day: dict) -> tuple[str, list[int], s
     if deep:
         marks.append("中期深度去杠杆")
     return label, votes, "够" if ok_pulse else "不足", marks, {n: got[n][0] for n in (1, 3, 5, 30, 60)}
+
+
+def _year_place(pctile) -> str:
+    if pctile is None:
+        return "放到这一年里，还比不出高低。"
+    n = round(pctile * 100)
+    if n < 20:
+        where = "很少见这么冷"
+    elif n < 40:
+        where = "比这一年大多数日子都安静"
+    elif n <= 60:
+        where = "算这一年的中等水平"
+    elif n <= 80:
+        where = "比这一年大多数日子都热闹"
+    else:
+        where = "很少见这么热"
+    return f"放到这一年里，今天{where}，大约只有 {n}% 的交易日成交比今天更少。"
+
+
+def _recent_crowd(label: str, baseline_short: bool) -> str:
+    if baseline_short:
+        return "最近能对比的天数不多，只能粗看热不热。"
+    return {
+        "很活跃": "最近几天买卖的人很多，比平时忙得多。",
+        "活跃": "最近几天参与的人变多了，比平时忙。",
+        "冷清": "最近几天买卖的人不多，比平时冷清。",
+        "没有": "最近几天还看不准人多不多。",
+    }.get(label, "和最近一两个月的平时差不多，不算热闹，也不算冷清。")
+
+
+def _down_use(down: int, label: str) -> str:
+    if not down:
+        if label in ("活跃", "很活跃"):
+            return "近 5 天指数没有下跌，人又多，追着买的人可能不少。"
+        return "近 5 天指数没有下跌。"
+    if down >= 3 and label in ("活跃", "很活跃"):
+        return f"近 5 天有 {down} 天指数下跌，成交还偏热，卖的人不少。"
+    if down >= 3 and label == "冷清":
+        return f"近 5 天有 {down} 天指数下跌，买卖的人也少，跌的时候接盘不多。"
+    if label in ("活跃", "很活跃"):
+        return f"近 5 天有 {down} 天指数下跌，这几天成交偏热。"
+    if label == "冷清":
+        return f"近 5 天有 {down} 天指数下跌，买卖的人不多。"
+    return f"近 5 天有 {down} 天指数下跌，成交没有跟着热起来。"
+
+
+def _turnover_story(when: str, amount: str, label: str, sides: dict, pctile, down: int, baseline_short: bool) -> str:
+    """给卡片底部的人话：今天成交多少、人多不多、跌的时候有没有跟着忙。"""
+    del sides
+    return (
+        f"{when} 两市成交 {amount}。{_recent_crowd(label, baseline_short)}"
+        f"{_year_place(pctile)}{_down_use(down, label)}"
+    )
+
+
+def _turnover_points(rows: list[dict], index_pct: dict[str, float] | None, index_close: dict[str, float] | None) -> list[dict]:
+    return [
+        {
+            "date": _iso(row.get("trade_date")), "value": _num(row.get("amount")),
+            "up": (index_pct or {}).get(_ymd(row.get("trade_date")), 0) >= 0,
+            "index": (index_close or {}).get(_ymd(row.get("trade_date"))),
+            "index_pct": (index_pct or {}).get(_ymd(row.get("trade_date"))),
+        }
+        for row in rows
+    ]
 
 
 def format_turnover(rows: list[dict], index_pct: dict[str, float] | None = None, index_close: dict[str, float] | None = None) -> dict:
@@ -482,21 +550,18 @@ def format_turnover(rows: list[dict], index_pct: dict[str, float] | None = None,
         "mz": scores,
         "mz_daily": mz_daily,
         "pctile": pctile,
+        "pctile_n": len(amounts),
         "label": label,
         "votes": votes,
         "baseline": "不足" if baseline_short else "够",
         "down_days": down,
-        "series": [
-            {
-                "date": _iso(row.get("trade_date")), "value": _num(row.get("amount")),
-                "up": (index_pct or {}).get(_ymd(row.get("trade_date")), 0) >= 0,
-                "index": (index_close or {}).get(_ymd(row.get("trade_date"))),
-                "index_pct": (index_pct or {}).get(_ymd(row.get("trade_date"))),
-            }
-            for row in rows[-60:]
-        ],
+        "series": _turnover_points(rows[-60:], index_pct, index_close),
+        "series_year": _turnover_points(rows[-240:], index_pct, index_close),
     }
-    return _body(facts, " ".join(item["text"] for item in facts) + "。冷清或活跃只说明热不热，不代表钱在进还是出。盘中同一时刻没有接。", metrics)
+    story = _turnover_story(
+        _iso(latest.get("trade_date")), _yi_plain(_num(latest.get("amount"))), label, sides, pctile, down, baseline_short,
+    )
+    return _body(facts, story, metrics)
 
 
 def format_etf(shares: dict[str, list[dict]], closes: dict[str, list[dict]]) -> dict:
@@ -598,7 +663,13 @@ def _etf_series(shares: dict[str, list[dict]]) -> dict:
                 delta = (sum(slot[code] for code in common) - sum(prev[code] for code in common)) / 1e4
         day_changes.append(delta)
         series.append({"date": _iso(day), "value": total, "delta": delta})
-    windows = {n: _growth(totals[-1], totals[-1 - n]) if len(totals) > n else None for n in SPANS}
+    # 每天在册的基金不一样，直接加总会跳。图和百分比改用「从今天的份额按每天净申购倒推」。
+    levels = [totals[-1]] * len(day_changes)
+    for index in range(len(day_changes) - 1, 0, -1):
+        levels[index - 1] = levels[index] - day_changes[index]
+    for row, level in zip(series, levels):
+        row["value"] = level
+    windows = {n: _growth(levels[-1], levels[-1 - n]) if len(levels) > n and levels[-1 - n] else None for n in (*SPANS, 20, 120)}
     last_gap = _day_gap(days[-2], days[-1])
     # 日变化相对自身常态的 1 日 Mz（和判定用的份额变化方向一致）
     day_dates = [_iso(day) for day in days]
@@ -610,22 +681,64 @@ def _etf_series(shares: dict[str, list[dict]]) -> dict:
             row["delta"] = round(float(delta), 2)
     return {
         "series": series[-60:],
+        "series_year": series[-240:],
         "total": totals[-1],
         "day_change": None if last_gap > 4 else day_changes[-1],
         "windows": windows,
         "mz_daily": mz_daily,
         "pctile": _pctile(totals[-240:], totals[-1]),
         "latest_date": _iso(days[-1]),
-        "items": [_etf_item(code, shares.get(code) or []) for code in codes],
+        "items": [item for code in codes if (item := _etf_item(code, shares.get(code) or []))],
     }
 
 
-def _etf_item(code: str, rows: list[dict]) -> dict:
+def etf_code(raw: str) -> str:
+    """6 位代码补上交易所。15、16 开头是深市，其余基金代码按沪市。"""
+    text = str(raw or "").strip().upper()
+    if not text:
+        return ""
+    if text.endswith((".SH", ".SZ")):
+        return text
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) != 6:
+        return text
+    suffix = ".SZ" if digits[:2] in ("15", "16") else ".SH"
+    return digits + suffix
+
+
+def _etf_item(code: str, rows: list[dict], name: str | None = None) -> dict | None:
     rows = sorted([row for row in rows if _num(row.get("fd_share")) is not None], key=lambda row: _ymd(row.get("trade_date")))
-    name = next((item[1] for item in ETF_BOOK if item[0] == code), code)
-    last = _num(rows[-1].get("fd_share")) / 1e4
-    prev = _num(rows[-2].get("fd_share")) / 1e4
-    return {"code": code, "name": name, "share": last, "day_change": last - prev}
+    if len(rows) < 2:
+        return None
+    label = name or next((item[1] for item in ETF_BOOK if item[0] == code), code.split(".")[0])
+    points = []
+    prev = None
+    for row in rows:
+        share = (_num(row.get("fd_share")) or 0) / 1e4
+        points.append({"date": _iso(row.get("trade_date")), "value": share, "delta": 0 if prev is None else share - prev})
+        prev = share
+    levels = [point["value"] for point in points]
+    windows = {n: _growth(levels[-1], levels[-1 - n]) if len(levels) > n and levels[-1 - n] else None for n in (*SPANS, 20, 120)}
+    return {
+        "code": code, "name": label, "share": levels[-1], "day_change": levels[-1] - levels[-2],
+        "latest_date": points[-1]["date"], "windows": windows, "series_year": points[-240:],
+    }
+
+
+def _margin_level_series(days: list[str], by_day: dict) -> list[dict]:
+    """余额是水平，chg 是余额比前一天多了还是少了。delta 仍是当日融资净买入。"""
+    points = []
+    prev = None
+    for day in days:
+        bal = by_day[day]["rzye"] / 1e8
+        points.append({
+            "date": _iso(day),
+            "value": bal,
+            "delta": (by_day[day]["rzmre"] - by_day[day]["rzche"]) / 1e8,
+            "chg": None if prev is None else bal - prev,
+        })
+        prev = bal
+    return points
 
 
 def format_margin(rows: list[dict], turnover: float | None = None) -> dict:
@@ -642,12 +755,16 @@ def format_margin(rows: list[dict], turnover: float | None = None) -> dict:
             value = _num(row.get(key))
             if value is not None:
                 slot[key] += value
-    days = sorted(day for day, slot in by_day.items() if len(slot["ex"]) >= 2 or not slot["ex"])
+    # 北交所余额很小。只来了沪市+北交所时不能当成全市场，否则余额会腰斩。
+    days = sorted(
+        day for day, slot in by_day.items()
+        if not slot["ex"] or {"SSE", "SZSE"} <= slot["ex"]
+    )
     if len(days) < 6:
         return _body([], "没有取到全市场两融")
     latest = by_day[days[-1]]
     prev = by_day[days[-2]]
-    windows = {n: _growth(latest["rzye"], by_day[_ago(days, n)]["rzye"]) if _ago(days, n) else None for n in SPANS}
+    windows = {n: _growth(latest["rzye"], by_day[_ago(days, n)]["rzye"]) if _ago(days, n) else None for n in (*SPANS, 20, 120)}
     ratio_day = windows[1]
     ratio5 = windows[5]
     ratio30 = windows[30]
@@ -687,6 +804,7 @@ def format_margin(rows: list[dict], turnover: float | None = None) -> dict:
              "delta": (by_day[day]["rzmre"] - by_day[day]["rzche"]) / 1e8}
             for day in days[-60:]
         ],
+        "series_year": _margin_level_series(days, by_day)[-240:],
     }
     return _body([{"id": "mkt.margin", "text": text}], text, metrics)
 
@@ -753,7 +871,12 @@ def format_south(hsgt: list[dict], ggt: list[dict]) -> dict:
     ]
     sums5 = [sum(item[1] for item in nets[index - 5:index]) for index in range(5, len(nets) + 1)]
     sums20 = [sum(item[1] for item in nets[index - 20:index]) for index in range(20, len(nets) + 1)]
-    south_windows = {n: sum(item[1] for item in nets[-n:]) if len(nets) >= n else None for n in SPANS}
+    south_windows = {n: sum(item[1] for item in nets[-n:]) if len(nets) >= n else None for n in (*SPANS, 20, 120)}
+    running = 0.0
+    south_year = []
+    for day, value in nets:
+        running += value
+        south_year.append({"date": _iso(day), "value": running, "delta": value})
     return _body([{"id": "mkt.south", "text": text}], text, {
         "date": _iso(latest.get("trade_date")),
         "level": level,
@@ -767,6 +890,7 @@ def format_south(hsgt: list[dict], ggt: list[dict]) -> dict:
         "five_avg": (sum(sums5) / len(sums5)) if sums5 else None,
         "pctile20": _pctile(sums20[-240:], sums20[-1]) if sums20 else None,
         "series": [{"date": _iso(day), "value": value} for day, value in nets[-60:]],
+        "series_year": south_year[-240:],
     })
 
 
@@ -1172,6 +1296,33 @@ def format_unlock(rows: list[dict], capped: bool = False) -> dict:
         total += shares
         ranked.append((shares, str(row.get("ts_code") or ""), _iso(row.get("float_date"))))
     ranked.sort(reverse=True)
+    by_code: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        shares = _num(row.get("float_share"))
+        day = _iso(row.get("float_date"))
+        code = str(row.get("ts_code") or "")
+        if shares is None or not day or not code:
+            continue
+        slot = by_code.setdefault((day, code), {"shares": 0.0, "ratio": 0.0, "kind": str(row.get("share_type") or "")[:12]})
+        slot["shares"] += shares
+        slot["ratio"] += _num(row.get("float_ratio")) or 0.0
+    grouped: dict[str, list[dict]] = {}
+    for (day, code), slot in by_code.items():
+        grouped.setdefault(day, []).append({
+            "code": code,
+            "shares": round(slot["shares"] / 1e8, 2),
+            "ratio": round(slot["ratio"], 2),
+            "kind": slot["kind"],
+        })
+    by_day = []
+    for day in sorted(grouped):
+        items = sorted(grouped[day], key=lambda item: item["shares"], reverse=True)
+        by_day.append({
+            "date": day,
+            "shares": round(sum(item["shares"] for item in items), 2),
+            "count": len(items),
+            "items": items[:8],
+        })
     top = "，".join(f"{code} {day} {shares / 1e8:.2f} 亿股" for shares, code, day in ranked[:5])
     text = f"窗口内解禁 {len(ranked)} 条，合计 {total / 1e8:.2f} 亿股。较大的几条：{top}。"
     if capped:
@@ -1181,6 +1332,7 @@ def format_unlock(rows: list[dict], capped: bool = False) -> dict:
         "total": total / 1e8,
         "capped": capped,
         "top": [{"code": code, "date": day, "shares": shares / 1e8} for shares, code, day in ranked[:5]],
+        "by_day": by_day,
     })
 
 
@@ -1417,8 +1569,34 @@ def _breadth(today: date) -> dict:
             history.setdefault(code, []).append(close)
     body = format_breadth(today_rows, history)
     body["metrics"]["date"] = _iso(day)
-    body["metrics"]["series"] = advance_decline_series(today, 30)
+    long_series = advance_decline_series(today, 240)
+    body["metrics"]["series"] = long_series[-30:]
+    body["metrics"]["series_year"] = long_series
     return _from("breadth", body)
+
+
+def limit_count_series(today: date, n: int = 240) -> list[dict]:
+    """近 n 个交易日涨停 / 跌停家数。不含北交所。"""
+    days = _open_dates(today, n)
+
+    def _rows(day: str) -> list[dict]:
+        return _cached(f"limit:{day}", lambda d=day: _pro().limit_list_d(trade_date=d))
+
+    out = []
+    for day, rows in zip(days, _parallel(days, _rows)):
+        if not rows:
+            continue
+        up = down = 0
+        for row in rows:
+            if board_limit(row.get("ts_code")) is None:
+                continue
+            kind = str(row.get("limit") or "")
+            if kind == "U":
+                up += 1
+            elif kind == "D":
+                down += 1
+        out.append({"date": _iso(day), "up": up, "down": down})
+    return out
 
 
 def _limits(today: date) -> dict:
@@ -1436,6 +1614,7 @@ def _limits(today: date) -> dict:
             today_pct = {str(row.get("ts_code") or ""): _num(row.get("pct_chg")) for row in daily if _num(row.get("pct_chg")) is not None}
         body = format_limits(rows, today_pct, prev_rows)
         body["metrics"]["date"] = _iso(day)
+        body["metrics"]["series_year"] = limit_count_series(today, 240)
         return _from("limits", body)
     return _from("limits", format_limits([]))
 
@@ -1581,7 +1760,7 @@ def _open_dates(today: date, count: int) -> list[str]:
     return days[-count:]
 
 
-_DAY_KEYS = {"daily", "limit", "margin_detail", "sw", "indflow"}
+_DAY_KEYS = {"daily", "limit", "margin_detail", "sw", "indflow", "dcflow"}
 _FLIGHT_LOCK = threading.Lock()
 _FLIGHT: dict[str, threading.Event] = {}
 
@@ -1720,16 +1899,55 @@ def _share_expect_ymd(today: date) -> str:
     return opens[-1]
 
 
+def _share_dates(rows: list[dict]) -> set[str]:
+    return {day for day in (_ymd(row.get("trade_date")) for row in rows or []) if day}
+
+
+def _page_frames(fetch_offset, page: int = 2000, cap: int = 6) -> list[dict]:
+    """按 offset 往后翻。下一页没有新交易日就停，避免接口忽略 offset 时死循环。"""
+    rows, seen = [], set()
+    for index in range(cap):
+        batch = _records(lambda off=index * page: fetch_offset(off))
+        if not batch:
+            break
+        fresh = 0
+        for row in batch:
+            day = _ymd(row.get("trade_date"))
+            mark = (day, str(row.get("ts_code") or ""))
+            if not day or mark in seen:
+                continue
+            seen.add(mark)
+            rows.append(row)
+            fresh += 1
+        if fresh == 0 or len(batch) < page:
+            break
+    return rows
+
+
+def _load_fund_share(code: str, start: str, end: str) -> list[dict]:
+    """先按区间分页。国家队要 60 个交易日基线，区间只回来一小段时，再取不带日期的历史并裁进窗口。"""
+    ranged = _page_frames(lambda off: _pro().fund_share(
+        ts_code=code, start_date=start, end_date=end, offset=off, limit=2000,
+    ))
+    if len(_share_dates(ranged)) >= 80:
+        return ranged
+    wide = _page_frames(lambda off: _pro().fund_share(ts_code=code, offset=off, limit=2000))
+    wide = [row for row in wide if start <= _ymd(row.get("trade_date")) <= end]
+    return wide if len(_share_dates(wide)) > len(_share_dates(ranged)) else ranged
+
+
 def fund_share_rows(code: str, today: date, days: int = 400) -> list[dict]:
     """宽基、国家队、板块共用同一段份额，避免同一只 ETF 按不同窗口各取一次。"""
     start = _ymd_offset(today, days)
     end = _ymd(today)
     expect = _share_expect_ymd(today)
-    return _cached_through(
-        f"fdshare:{code}:{start}:{end}",
-        expect,
-        lambda c=code, s=start, e=end: _pro().fund_share(ts_code=c, start_date=s, end_date=e),
-    )
+    name = f"fdshare:{code}:{start}:{end}"
+    rows = _cached_through(name, expect, lambda c=code, s=start, e=end: _load_fund_share(c, s, e))
+    # 上午的短缓存会盖住后面的补拉：不到 80 个交易日就丢掉，再取一次。
+    if len(_share_dates(rows)) >= 80:
+        return rows
+    cache.delete(f"market_tape:{name}")
+    return _cached_through(name, expect, lambda c=code, s=start, e=end: _load_fund_share(c, s, e))
 
 
 def fund_bar_rows(code: str, today: date, days: int = 400) -> list[dict]:

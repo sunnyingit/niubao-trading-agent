@@ -278,7 +278,9 @@ def _row(meta: tuple, em: dict, tx: dict, now: datetime) -> dict:
                 note = "SOXX ETF 近似"
                 name = "费城半导体"
 
-    if group in ("us", "tech"):
+    if group == "hk":
+        state, as_of = _hk_as_of(now)
+    elif group in ("us", "tech"):
         as_of = _us_as_of(now)
         state = "closed"
     else:
@@ -339,11 +341,79 @@ _SEARCH_OK = {
 _SEARCH_OK_NAME = {"美股", "韩股", "指数", "港股"}
 
 
+# 东财列表经常不给港股。这些用腾讯行情补现价。
+_QUOTE_TX = {
+    "100.HSI": "hkHSI",
+    "124.HSTECH": "hkHSTECH",
+    "116.00700": "hk00700",
+    "100.DJI": "s_usDJI",
+}
+# 东财 K 线没有的，用腾讯日 K / 周 K。字段是日期、开、收、高、低、量。
+_KLINE_TX = {
+    "100.SPX": "us.INX",
+    "100.NDX": "us.IXIC",
+    "100.DJI": "us.DJI",
+    "105.NVDA": "usNVDA",
+    "100.HSI": "hkHSI",
+    "124.HSTECH": "hkHSTECH",
+    "116.00700": "hk00700",
+}
+_HK = {"100.HSI", "124.HSTECH", "116.00700"}
+
+
+def _hk_as_of(now: datetime) -> tuple[str, str]:
+    """港股和北京时间同一时区：上午 9:30–12:00，下午 13:00–16:00。"""
+    if now.weekday() >= 5:
+        return "closed", "休市"
+    hm = now.hour * 60 + now.minute
+    if (9 * 60 + 30) <= hm < 12 * 60 or 13 * 60 <= hm < 16 * 60:
+        return "live", f"{now:%H:%M} 实时"
+    if hm < 9 * 60 + 30:
+        return "pre", "未开盘"
+    return "closed", "已收盘"
+
+
+def _hk_tx(secid: str) -> str:
+    """116.09988 → hk09988。港股代码不满 5 位时补零。"""
+    market, _, code = secid.partition(".")
+    if market == "116" and code.isdigit():
+        return "hk" + code.zfill(5)
+    return ""
+
+
+# 商品、外汇不走美股简码。122.BTC 若套成 s_usBTC，会拿到一只 26 美元的比特币 ETF。
+_COMMODITY_MKT = {"101", "102", "103", "109", "112", "113", "118", "122", "134", "142"}
+# 新浪外盘期货：现价用 hf_，日线用主连代码。
+_SINA_HF = {
+    "101.GC00Y": "hf_GC",
+    "101.SI00Y": "hf_SI",
+    "122.BTC": "hf_BTC",
+}
+_SINA_GLOBAL = {
+    "101.GC00Y": "GC",
+    "101.SI00Y": "SI",
+    "122.BTC": "BTC",
+}
+_SINA_NAME = {
+    "101.GC00Y": "COMEX黄金",
+    "101.SI00Y": "COMEX白银",
+    "122.BTC": "比特币",
+}
+
+
 def _tx_symbol(secid: str, group: str) -> str:
+    if secid in _QUOTE_TX:
+        return _QUOTE_TX[secid]
+    hk = _hk_tx(secid)
+    if hk:
+        return hk
+    market = secid.split(".", 1)[0]
+    if market in _COMMODITY_MKT:
+        return ""
     code = secid.split(".", 1)[-1]
     if group == "kr":
         return f"kr{code}" if code.isdigit() else ""
-    if group in ("us", "tech", "extra"):
+    if group in ("us", "tech", "extra", "hk"):
         # 简码指数走特例；个股一般是 s_usCODE
         known = {item[0]: item[3] for item in _WATCH}
         if secid in known:
@@ -384,19 +454,19 @@ def _parse_extra_secids(raw: str | list[str] | None) -> list[str]:
     return out
 
 
-def search(q: str, limit: int = 8) -> list[dict]:
-    """按代码/名称搜美股、韩股、相关指数，返回可加入外盘的 secid。"""
+def search(q: str, limit: int = 8, scope: str = "") -> list[dict]:
+    """按代码/名称搜可加入的海外品种。scope=asset 时收黄金、原油这类全球资产。"""
     text = (q or "").strip()
     if not text:
         return []
     limit = max(1, min(int(limit or 8), 15))
-    key = f"market_overseas:search:{text}:{limit}"
+    key = f"market_overseas:search:{scope}:{text}:{limit}"
     cached = cache.get(key)
     if cached is not None:
         return cached
     url = (
         "https://searchapi.eastmoney.com/api/suggest/get"
-        f"?input={quote(text)}&type=14&token=D43BF785C67F90015BB305A730791580"
+        f"?input={quote(text)}&type=14&token=D43BF785C67F90015BB305A730791580&count=20"
     )
     try:
         body = _http_json(url)
@@ -413,7 +483,10 @@ def search(q: str, limit: int = 8) -> list[dict]:
         type_name = str(raw.get("SecurityTypeName") or "")
         if not code or not mkt.isdigit():
             continue
-        if classify not in _SEARCH_OK and type_name not in _SEARCH_OK_NAME and mkt not in {"100", "105", "177", "251"}:
+        if scope == "asset":
+            if mkt not in _COMMODITY_MKT:
+                continue
+        elif classify not in _SEARCH_OK and type_name not in _SEARCH_OK_NAME and mkt not in {"100", "105", "177", "251"}:
             continue
         secid = str(raw.get("QuoteID") or f"{mkt}.{code}")
         if secid in seen:
@@ -436,7 +509,7 @@ def search(q: str, limit: int = 8) -> list[dict]:
 def _extra_meta(secid: str, names: dict[str, str] | None = None) -> tuple:
     code = secid.split(".", 1)[-1]
     mkt = secid.split(".", 1)[0]
-    group = _group_of_mkt(mkt)
+    group = "hk" if secid in _HK else _group_of_mkt(mkt)
     name = (names or {}).get(secid) or (names or {}).get(code) or code
     return (secid, group, name, _tx_symbol(secid, group))
 
@@ -487,6 +560,7 @@ def build(now: datetime | None = None, extra: str | list[str] | None = None, nam
             row["name"] = str(raw["f14"])
     _fill_kospi_tushare(kr, errors)
     built = us + kr + tech + extra_rows
+    _fill_sina_hf(built)
     ok_n = sum(1 for row in built if row.get("ok"))
     partial = bool(errors) or (0 < ok_n < len(built))
     status = "ok" if ok_n else "error"
@@ -520,3 +594,262 @@ def build(now: datetime | None = None, extra: str | list[str] | None = None, nam
         },
         "note": "隔夜与海外情绪参考，不是买卖建议",
     }
+
+
+_SECID = re.compile(r"^\d+\.[A-Za-z0-9]+$")
+
+
+def _fill_sina_hf(rows: list[dict]) -> None:
+    """东财没有黄金、白银、比特币现价时，用新浪外盘期货补。"""
+    missing = [row for row in rows if not row.get("ok") and str(row.get("secid") or "").upper() in _SINA_HF]
+    if not missing:
+        return
+    symbols = [_SINA_HF[str(row["secid"]).upper()] for row in missing]
+    url = "https://hq.sinajs.cn/list=" + ",".join(symbols)
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            text = resp.read().decode("gbk", "replace")
+    except Exception:
+        return
+    quotes: dict[str, dict] = {}
+    for line in text.splitlines():
+        if "hq_str_" not in line or '="' not in line:
+            continue
+        left, _, right = line.partition('="')
+        sym = left.split("hq_str_")[-1].strip()
+        parts = right.rstrip(";").strip().strip('"').split(",")
+        if len(parts) < 8:
+            continue
+        price = _num(parts[0])
+        prev = _num(parts[7])
+        if price is None or price <= 0:
+            continue
+        change = None if not prev else price - prev
+        pct = None if not prev else change / prev * 100
+        quotes[sym] = {"price": price, "pct": pct, "change": change}
+    for row in missing:
+        hit = quotes.get(_SINA_HF[str(row["secid"]).upper()])
+        if not hit:
+            continue
+        row["price"] = hit["price"]
+        row["pct"] = None if hit["pct"] is None else round(hit["pct"], 2)
+        row["change"] = None if hit["change"] is None else round(hit["change"], 4)
+        row["source"] = "sina"
+        row["ok"] = True
+
+
+def _sina_global_kline(secid: str, period: str, limit: int) -> list[dict]:
+    """COMEX 黄金、白银、比特币主连日线。东财这条经常是空的。"""
+    symbol = _SINA_GLOBAL.get(secid)
+    if not symbol:
+        return []
+    url = (
+        "https://stock2.finance.sina.com.cn/futures/api/json.php/"
+        "GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=" + quote(symbol)
+    )
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            rows = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            items.append({
+                "d": str(row.get("date") or "")[:10],
+                "o": float(row.get("open")),
+                "c": float(row.get("close")),
+                "h": float(row.get("high")),
+                "l": float(row.get("low")),
+                "v": float(row.get("volume") or 0),
+            })
+        except (TypeError, ValueError):
+            continue
+    items = [row for row in items if len(row["d"]) == 10]
+    if period == "week":
+        items = _week_bars(items)
+    return items[-limit:]
+
+
+def kline(secid: str, period: str = "day", limit: int = 120) -> dict:
+    """外盘日 K / 周 K。东财 K 线，给价格走势卡用。"""
+    secid = str(secid or "").strip().upper()
+    if not _SECID.match(secid):
+        raise ValueError("secid 不对")
+    period = "week" if period == "week" else "day"
+    limit = max(20, min(int(limit or 120), 260))
+    klt = "102" if period == "week" else "101"
+    key = f"market_overseas:k:{secid}:{klt}:{limit}"
+    cached = cache.get(key)
+    if isinstance(cached, dict) and cached.get("items"):
+        return cached
+    url = (
+        "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+        f"?secid={quote(secid)}&fields1=f1,f2,f3,f4,f5,f6"
+        "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+        f"&klt={klt}&fqt=1&end=20500101&lmt={limit}"
+    )
+    items = []
+    name = ""
+    try:
+        data = _http_json(url, timeout=8)
+        body = (data or {}).get("data") or {}
+        name = str(body.get("name") or "")
+        for line in body.get("klines") or []:
+            parts = str(line).split(",")
+            if len(parts) < 6:
+                continue
+            try:
+                items.append({
+                    "d": parts[0],
+                    "o": float(parts[1]),
+                    "c": float(parts[2]),
+                    "h": float(parts[3]),
+                    "l": float(parts[4]),
+                    "v": float(parts[5] or 0),
+                })
+            except ValueError:
+                continue
+    except Exception:
+        items = []
+    if len(items) < 20:
+        alt = _tencent_kline(secid, period, limit)
+        if len(alt) >= 20:
+            items = alt
+    if len(items) < 20:
+        alt = _sina_us_kline(secid, period, limit)
+        if len(alt) >= 2:
+            items = alt
+            if not name:
+                name = secid.split(".", 1)[-1]
+    if len(items) < 20:
+        alt = _sina_global_kline(secid, period, limit)
+        if len(alt) >= 20:
+            items = alt
+            if not name or name == secid:
+                name = _SINA_NAME.get(secid, name)
+    out = {
+        "secid": secid,
+        "name": name or secid,
+        "period": period,
+        "items": items,
+        "last": None if len(items) < 2 else {
+            "d": items[-1]["d"],
+            "c": items[-1]["c"],
+            "chg_pct": round((items[-1]["c"] / items[-2]["c"] - 1) * 100, 2) if items[-2]["c"] else None,
+        },
+    }
+    if items:
+        cache.set(key, out, 30 * 60)
+    return out
+
+
+def _tencent_kline(secid: str, period: str, limit: int) -> list[dict]:
+    """腾讯日 K / 周 K。一行是日期、开盘、收盘、最高、最低、成交量。"""
+    symbol = _KLINE_TX.get(secid) or _hk_tx(secid)
+    if not symbol:
+        return []
+    kind = "week" if period == "week" else "day"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={quote(symbol)},{kind},,,{limit},qfq"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return []
+    node = ((data or {}).get("data") or {}).get(symbol) or {}
+    rows = node.get("qfq" + kind) or node.get(kind) or []
+    items = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        try:
+            items.append({
+                "d": str(row[0])[:10],
+                "o": float(row[1]),
+                "c": float(row[2]),
+                "h": float(row[3]),
+                "l": float(row[4]),
+                "v": float(row[5] or 0) if len(row) > 5 else 0,
+            })
+        except (TypeError, ValueError):
+            continue
+    if period == "week" and len(items) < 20:
+        daily = _tencent_kline(secid, "day", min(limit * 5, 800))
+        if len(daily) >= 10:
+            items = _week_bars(daily)
+    return items[-limit:]
+
+
+def _sina_us_kline(secid: str, period: str, limit: int) -> list[dict]:
+    """美股个股日 K。东财这条经常被断开，新浪有完整日线，周 K 由日线并出来。"""
+    market, _, code = secid.partition(".")
+    if market != "105" or not code.isalpha():
+        return []
+    url = "https://stock.finance.sina.com.cn/usstock/api/json.php/US_MinKService.getDailyK?symbol=" + quote(code)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://stock.finance.sina.com.cn/"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            rows = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            items.append({
+                "d": str(row.get("d") or "")[:10],
+                "o": float(row.get("o")),
+                "c": float(row.get("c")),
+                "h": float(row.get("h")),
+                "l": float(row.get("l")),
+                "v": float(row.get("v") or 0),
+            })
+        except (TypeError, ValueError):
+            continue
+    items = [row for row in items if len(row["d"]) == 10]
+    items.sort(key=lambda row: row["d"])
+    if period == "week":
+        items = _week_bars(items)
+    return items[-limit:]
+
+
+def _week_bars(items: list[dict]) -> list[dict]:
+    """把日线收成周线：开盘取该周第一天，收盘取最后一天。"""
+    from datetime import datetime
+
+    order: list[str] = []
+    buckets: dict[str, dict] = {}
+    for bar in items:
+        try:
+            day = datetime.strptime(bar["d"], "%Y-%m-%d")
+        except ValueError:
+            continue
+        year, week, _ = day.isocalendar()
+        key = f"{year}-W{week:02d}"
+        got = buckets.get(key)
+        if got is None:
+            buckets[key] = dict(bar)
+            order.append(key)
+            continue
+        got["h"] = max(got["h"], bar["h"])
+        got["l"] = min(got["l"], bar["l"])
+        got["c"] = bar["c"]
+        got["v"] = got["v"] + bar["v"]
+        got["d"] = bar["d"]
+    return [buckets[key] for key in order]

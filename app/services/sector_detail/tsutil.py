@@ -13,8 +13,11 @@ def call(fn, required: bool = False):
 
 
 def records(frame) -> list[dict]:
+    """DataFrame 转成行。已经是行列表的原样留下，缓存层不会把份额序列吞掉。"""
     if frame is None:
         return []
+    if isinstance(frame, list):
+        return [row for row in frame if isinstance(row, dict)]
     empty = getattr(frame, "empty", None)
     if empty is True:
         return []

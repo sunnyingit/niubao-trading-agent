@@ -97,6 +97,12 @@ def create_app() -> Flask:
     def healthz():
         return {"status": "ok"}
 
+    @app.route("/market")
+    def market_page():
+        from flask import send_from_directory
+
+        return send_from_directory(app.static_folder, "market.html")
+
     return app
 
 

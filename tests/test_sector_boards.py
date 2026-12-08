@@ -19,6 +19,10 @@ class UpDaysTest(unittest.TestCase):
         self.assertEqual(up_days(closes), 2)
         self.assertEqual(up_days([("2026-01-01", 10.0)]), 0)
         self.assertEqual(up_days([]), 0)
+        from app.services.market_sector import down_days
+        self.assertEqual(down_days(closes), 0)
+        self.assertEqual(down_days([("d1", 10.0), ("d2", 9.0), ("d3", 8.5)]), 2)
+        self.assertEqual(down_days([("d1", 10.0), ("d2", 10.0), ("d3", 9.0)]), 1)
 
 
 class BoardWordingTest(unittest.TestCase):
@@ -37,12 +41,16 @@ class BoardWordingTest(unittest.TestCase):
         from app.services.market_page import _sector_boards
 
         rows = [
-            {"name": "半导体", "source": "etf", "money_z": 2.0, "price_z": 0.2, "up_days": 3, "heat": 1.5, "ret5": 0.02, "flow": 12.0},
-            {"name": "仅价强", "source": "etf", "money_z": 1.2, "price_z": 1.1, "up_days": 0, "heat": 0.9, "ret5": 0.01, "flow": 3.0},
-            {"name": "放量未连涨", "source": "etf", "money_z": 1.5, "price_z": 0.2, "up_days": 0, "heat": 1.4, "ret5": 0.0, "flow": 5.0},
-            {"name": "放量但在跌", "source": "etf", "money_z": 1.5, "price_z": 0.2, "up_days": 0, "heat": 1.4, "ret5": -0.02, "flow": 5.0},
-            {"name": "煤炭", "source": "etf", "money_z": -2.1, "price_z": -1.0, "up_days": 0, "heat": 1.0, "ret5": -0.02, "flow": -8.0},
-            {"name": "估算严", "source": "industry", "money_z": 1.1, "price_z": 1.5, "up_days": 2, "heat": 1.0, "ret5": 0.01, "flow": 1.0},
+            {"name": "半导体", "source": "etf", "money_z": 2.0, "price_z": 0.2, "up_days": 3, "heat": 1.5, "ret5": 0.02, "flow": 12.0, "flow_day": 4.0},
+            {"name": "仅价强", "source": "etf", "money_z": 1.2, "price_z": 1.1, "up_days": 1, "heat": 0.9, "ret5": 0.01, "flow": 3.0, "flow_day": 1.0},
+            {"name": "放量未连涨", "source": "etf", "money_z": 1.5, "price_z": 0.2, "up_days": 1, "heat": 1.4, "ret5": 0.0, "flow": 5.0, "flow_day": 2.0},
+            {"name": "放量但在跌", "source": "etf", "money_z": 1.5, "price_z": 0.2, "up_days": 0, "heat": 1.4, "ret5": -0.02, "flow": 5.0, "flow_day": 1.0},
+            {"name": "最近一天出", "source": "etf", "money_z": 2.0, "price_z": 1.2, "up_days": 2, "heat": 1.2, "ret5": 0.02, "flow": 6.0, "flow_day": -0.4},
+            {"name": "收盘没涨", "source": "etf", "money_z": 2.0, "price_z": 1.5, "up_days": 0, "heat": 1.5, "ret5": 0.02, "flow": 6.0, "flow_day": 1.0},
+            {"name": "煤炭", "source": "etf", "money_z": -2.1, "price_z": -1.0, "up_days": 0, "heat": 1.0, "ret5": -0.02, "ret1": -0.01, "flow": -8.0, "flow_day": -3.0},
+            {"name": "合计在出今天进", "source": "etf", "money_z": -2.2, "price_z": -1.0, "up_days": 0, "heat": 1.0, "ret5": -0.02, "ret1": -0.01, "flow": -4.0, "flow_day": 0.3},
+            {"name": "今天出但没收跌", "source": "etf", "money_z": -2.0, "price_z": -0.4, "up_days": 1, "heat": 1.0, "ret5": -0.01, "ret1": 0.004, "flow": -3.0, "flow_day": -1.0},
+            {"name": "估算严", "source": "industry", "money_z": 1.1, "price_z": 1.5, "up_days": 2, "heat": 1.0, "ret5": 0.01, "flow": 1.0, "flow_day": 0.4},
         ]
         boards = _sector_boards(rows)
         rising = [item["name"] for item in boards["rising"]]
@@ -50,9 +58,13 @@ class BoardWordingTest(unittest.TestCase):
         self.assertEqual(rising[0], "半导体")  # 放量优先
         self.assertIn("仅价强", rising)
         self.assertIn("放量未连涨", rising)
-        self.assertNotIn("放量但在跌", rising)  # 价未齐不补进在攻
+        self.assertNotIn("放量但在跌", rising)  # 最近一天没收涨
+        self.assertNotIn("最近一天出", rising)  # 两日合计仍进，但最近一天已出
+        self.assertNotIn("收盘没涨", rising)
         self.assertNotIn("估算严", rising)  # industry 门槛 1.3
         self.assertEqual(exiting[0], "煤炭")
+        self.assertNotIn("合计在出今天进", exiting)
+        self.assertNotIn("今天出但没收跌", exiting)
         tip = boards["rising"][0]["money_tip"]
         self.assertIn("资金偏进", tip)
         self.assertIn("+2.0", tip)
@@ -65,6 +77,19 @@ class BoardWordingTest(unittest.TestCase):
         self.assertNotIn("放量未连涨", up)  # ret5==0 不算涨
         self.assertEqual(down[:2], ["放量但在跌", "煤炭"])  # 同为 -2%，保持原序
         self.assertNotIn("放量未连涨", down)
+
+    def test_burst_is_today_jump_with_fresh_money(self):
+        from app.services.market_page import _sector_boards
+
+        rows = [
+            {"name": "算力", "source": "concept", "money_z": 0.4, "money_z1": 1.6, "ret1": 0.035, "ret5": 0.01, "flow_day": 8.0, "up_days": 1, "heat": 1.1, "flow": 2.0},
+            {"name": "更猛", "source": "etf", "money_z": 0.2, "money_z1": 1.2, "ret1": 0.05, "ret5": 0.02, "flow_day": 3.0, "up_days": 1, "heat": 1.0, "flow": 1.0},
+            {"name": "只涨不进", "source": "etf", "money_z": 0.2, "money_z1": 0.4, "ret1": 0.04, "ret5": 0.04, "flow_day": 1.0, "up_days": 1, "heat": 1.0, "flow": 1.0},
+            {"name": "进了没涨够", "source": "etf", "money_z": 1.5, "money_z1": 1.4, "ret1": 0.012, "ret5": 0.02, "flow_day": 3.0, "up_days": 1, "heat": 1.3, "flow": 4.0},
+            {"name": "今天在出", "source": "etf", "money_z": 0.2, "money_z1": 1.8, "ret1": 0.03, "ret5": 0.01, "flow_day": -1.0, "up_days": 1, "heat": 1.2, "flow": 1.0},
+        ]
+        names = [item["name"] for item in _sector_boards(rows)["burst"]]
+        self.assertEqual(names, ["更猛", "算力"])
 
 
 if __name__ == "__main__":

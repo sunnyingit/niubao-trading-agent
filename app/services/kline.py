@@ -198,6 +198,90 @@ def _index_pool() -> list[dict]:
     return pool
 
 
+def _py_initial(ch: str) -> str:
+    """汉字的拼音首字母。用 GBK 区位，不依赖第三方拼音库。"""
+    if "A" <= ch <= "Z" or "a" <= ch <= "z":
+        return ch.upper()
+    try:
+        raw = ch.encode("gbk")
+    except UnicodeEncodeError:
+        return ""
+    if len(raw) < 2:
+        return ""
+    code = raw[0] * 256 + raw[1] - 65536
+    bounds = (
+        (-20319, "A"), (-20283, "B"), (-19775, "C"), (-19218, "D"), (-18710, "E"),
+        (-18526, "F"), (-18239, "G"), (-17922, "H"), (-17417, "J"), (-16474, "K"),
+        (-16212, "L"), (-15640, "M"), (-15165, "N"), (-14922, "O"), (-14914, "P"),
+        (-14630, "Q"), (-14149, "R"), (-14090, "S"), (-13318, "T"), (-12838, "W"),
+        (-12556, "X"), (-11847, "Y"), (-11055, "Z"),
+    )
+    if code < bounds[0][0] or code > -10247:
+        return ""
+    letter = "A"
+    for start, nxt in bounds:
+        if code < start:
+            break
+        letter = nxt
+    return letter
+
+
+def _initials(name: str) -> str:
+    return "".join(_py_initial(ch) for ch in name)
+
+
+def _in_order(query: str, name: str) -> bool:
+    """查询里的字按顺序出现即可，中间可以隔开。"""
+    if len(query) < 2:
+        return False
+    pos = 0
+    for ch in name:
+        if ch == query[pos]:
+            pos += 1
+            if pos == len(query):
+                return True
+    return False
+
+
+def _stock_search(text: str, limit: int) -> list[dict]:
+    """A 股模糊搜索：名称开头、名称里包含、拼音首字母、字按顺序、代码里包含。"""
+    from app.tools.stock import _listed_stocks
+
+    upper = text.upper()
+    letters = text.isascii() and text.isalpha()
+    digits = text.isdigit()
+    ranked = []
+    for order, row in enumerate(_listed_stocks()):
+        code = str(row.get("ts_code") or "")
+        if not code.endswith(_A_SHARE):
+            continue
+        name = str(row.get("name") or "")
+        symbol = str(row.get("symbol") or code.split(".")[0])
+        initials = str(row.get("_ini") or "")
+        if not initials:
+            initials = _initials(name)
+            row["_ini"] = initials
+        if name.startswith(text) or symbol.startswith(text) or code.startswith(upper):
+            rank = 0
+        elif text in name:
+            rank = 1 if name.endswith(text) else 2
+        elif digits and text in symbol:
+            rank = 1 if symbol.endswith(text) else 2
+        elif letters and initials.startswith(upper):
+            rank = 2
+        elif letters and upper in initials:
+            rank = 3
+        elif _in_order(text, name):
+            rank = 4
+        else:
+            continue
+        ranked.append((rank, len(name), code, row))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [{
+        "ts_code": r["ts_code"], "name": r["name"], "kind": "stock", "note": r.get("industry") or "",
+    } for _, _, _, r in ranked[:limit]]
+
+
 def search(query: str, kind: str = "index", limit: int = SEARCH_LIMIT) -> list[dict]:
     """行情弹窗的搜索：kind=index 找指数和 ETF，kind=stock 找 A 股。名称开头匹配的排前面，其次是名称包含、代码前缀。"""
     text = (query or "").strip()
@@ -205,10 +289,7 @@ def search(query: str, kind: str = "index", limit: int = SEARCH_LIMIT) -> list[d
         return []
     upper = text.upper()
     if kind == "stock":
-        from app.synthesis import quotes
-
-        rows = [r for r in quotes.search(text, limit=limit * 3) if str(r["ts_code"]).endswith(_A_SHARE)]
-        return [{"ts_code": r["ts_code"], "name": r["name"], "kind": "stock", "note": r.get("industry") or ""} for r in rows[:limit]]
+        return _stock_search(text, limit)
     ranked = []
     for order, row in enumerate(_index_pool()):
         names = [row["name"]] + ([row["full"]] if row["full"] else [])
