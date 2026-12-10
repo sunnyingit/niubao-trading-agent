@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from app.tools import cache
 from app.tools.stock import resolve_stock
@@ -31,8 +34,10 @@ MA_DAYS = (5, 20, 60)
 
 
 def kind_of(code: str) -> str:
-    """只看代码长相：沪市 000 开头、深市 399 开头、中证/申万/国证后缀的是指数，沪 5 开头、深 15/16 开头的是 ETF。"""
+    """只看代码长相：沪市 000 开头、深市 399 开头、中证/申万/国证后缀的是指数，沪 5 开头、深 15/16 开头的是 ETF，.HK 是港股。"""
     num, _, market = code.partition(".")
+    if market == "HK":
+        return "hk"
     if code in {c for c, _, _ in INDEXES}:
         return "index"
     if market in ("CSI", "SI", "CNI", "MSCI", "CI"):
@@ -42,6 +47,38 @@ def kind_of(code: str) -> str:
     if market == "SH" and num.startswith("5") or market == "SZ" and num.startswith(("15", "16")):
         return "etf"
     return "stock"
+
+
+def _tencent_hk_bars(code: str, period: str) -> list[dict]:
+    """港股日线走腾讯行情。tushare 的 hk_daily 每小时只能调一次，画走势不够用。"""
+    symbol = "hk" + code.split(".", 1)[0].zfill(5)
+    limit = {"day": 800, "week": 1400, "month": 2000}.get(period, 800)
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={quote(symbol)},day,,,{limit},qfq"
+    try:
+        req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+        with urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - 腾讯取不到时再退回 hk_daily
+        return []
+    node = ((data or {}).get("data") or {}).get(symbol) or {}
+    rows = node.get("qfqday") or node.get("day") or []
+    out = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        try:
+            out.append({
+                "d": str(row[0])[:10],
+                "o": float(row[1]),
+                "c": float(row[2]),
+                "h": float(row[3]),
+                "l": float(row[4]),
+                "v": float(row[5] or 0) if len(row) > 5 else 0.0,
+            })
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda r: r["d"])
+    return out
 
 
 def _ymd(d) -> str:
@@ -59,17 +96,24 @@ def daily_bars(code: str, period: str) -> list[dict]:
     cached = cache.get(key)
     if cached is not None:
         return cached
+    kind = kind_of(code)
+    if kind == "hk":
+        got = _tencent_hk_bars(code, period)
+        if got:
+            cache.set(key, got, TTL)
+            return got
     from app.tools.tushare_client import get_pro
 
     pro = get_pro()
     end = datetime.now()
     start = (end - timedelta(days=HISTORY_DAYS[period])).strftime("%Y%m%d")
     stop = end.strftime("%Y%m%d")
-    kind = kind_of(code)
     if kind == "index":
         frame = pro.index_daily(ts_code=code, start_date=start, end_date=stop)
     elif kind == "etf":
         frame = pro.fund_daily(ts_code=code, start_date=start, end_date=stop)
+    elif kind == "hk":
+        frame = pro.hk_daily(ts_code=code, start_date=start, end_date=stop)
     else:
         import tushare as ts
 
@@ -130,7 +174,7 @@ def name_of(code: str) -> str:
     for c, name, _ in INDEXES:
         if c == code:
             return name
-    if kind_of(code) != "stock":
+    if kind_of(code) not in ("stock", "hk"):
         for row in _index_pool():
             if row["ts_code"] == code:
                 return row["name"]
@@ -243,47 +287,75 @@ def _in_order(query: str, name: str) -> bool:
     return False
 
 
+def _explicit_hk(text: str) -> bool:
+    """1 到 5 位数字、带 .HK，或写了港股，才把港股排到 A 股前面。"""
+    raw = text.strip()
+    upper = raw.upper()
+    if ".HK" in upper or upper.endswith("HK"):
+        return True
+    if any(tok in raw for tok in ("港股", "港股通", "恒生")):
+        return True
+    return raw.isdigit() and len(raw) <= 5
+
+
 def _stock_search(text: str, limit: int) -> list[dict]:
-    """A 股模糊搜索：名称开头、名称里包含、拼音首字母、字按顺序、代码里包含。"""
-    from app.tools.stock import _listed_stocks
+    """A 股和港股模糊搜索：名称开头、名称里包含、拼音首字母、字按顺序、代码里包含。默认 A 股在前。"""
+    from app.tools.stock import _hk_stocks, _listed_stocks
 
     upper = text.upper()
     letters = text.isascii() and text.isalpha()
     digits = text.isdigit()
+    hk_pad = text.zfill(5) if digits and len(text) <= 5 else ""
+    prefer_hk = _explicit_hk(text)
+    pools = []
+    try:
+        pools.append((False, _listed_stocks()))
+    except Exception:  # noqa: BLE001 - 名单取不到时另一边仍可搜
+        pass
+    try:
+        pools.append((True, _hk_stocks()))
+    except Exception:  # noqa: BLE001
+        pass
     ranked = []
-    for order, row in enumerate(_listed_stocks()):
-        code = str(row.get("ts_code") or "")
-        if not code.endswith(_A_SHARE):
-            continue
-        name = str(row.get("name") or "")
-        symbol = str(row.get("symbol") or code.split(".")[0])
-        initials = str(row.get("_ini") or "")
-        if not initials:
-            initials = _initials(name)
-            row["_ini"] = initials
-        if name.startswith(text) or symbol.startswith(text) or code.startswith(upper):
-            rank = 0
-        elif text in name:
-            rank = 1 if name.endswith(text) else 2
-        elif digits and text in symbol:
-            rank = 1 if symbol.endswith(text) else 2
-        elif letters and initials.startswith(upper):
-            rank = 2
-        elif letters and upper in initials:
-            rank = 3
-        elif _in_order(text, name):
-            rank = 4
-        else:
-            continue
-        ranked.append((rank, len(name), code, row))
-    ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+    for is_hk, rows in pools:
+        market_rank = 0 if is_hk == prefer_hk else 2
+        for row in rows:
+            code = str(row.get("ts_code") or "")
+            if is_hk:
+                if not code.endswith(".HK"):
+                    continue
+            elif not code.endswith(_A_SHARE):
+                continue
+            name = str(row.get("name") or "")
+            symbol = str(row.get("symbol") or code.split(".")[0])
+            initials = str(row.get("_ini") or "")
+            if not initials:
+                initials = _initials(name)
+                row["_ini"] = initials
+            if name.startswith(text) or symbol.startswith(text) or code.startswith(upper) or (hk_pad and symbol == hk_pad):
+                rank = 0
+            elif text in name:
+                rank = 1 if name.endswith(text) else 2
+            elif digits and text in symbol:
+                rank = 1 if symbol.endswith(text) else 2
+            elif letters and initials.startswith(upper):
+                rank = 2
+            elif letters and upper in initials:
+                rank = 3
+            elif _in_order(text, name):
+                rank = 4
+            else:
+                continue
+            ranked.append((rank, market_rank, len(name), code, row))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
     return [{
-        "ts_code": r["ts_code"], "name": r["name"], "kind": "stock", "note": r.get("industry") or "",
-    } for _, _, _, r in ranked[:limit]]
+        "ts_code": r["ts_code"], "name": r["name"], "kind": "hk" if str(r["ts_code"]).endswith(".HK") else "stock",
+        "note": "港股" if str(r["ts_code"]).endswith(".HK") else (r.get("industry") or ""),
+    } for _, _, _, _, r in ranked[:limit]]
 
 
 def search(query: str, kind: str = "index", limit: int = SEARCH_LIMIT) -> list[dict]:
-    """行情弹窗的搜索：kind=index 找指数和 ETF，kind=stock 找 A 股。名称开头匹配的排前面，其次是名称包含、代码前缀。"""
+    """行情弹窗的搜索：kind=index 找指数和 ETF，kind=stock 找 A 股和港股。名称开头匹配的排前面，其次是名称包含、代码前缀。"""
     text = (query or "").strip()
     if not text:
         return []

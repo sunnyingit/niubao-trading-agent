@@ -81,6 +81,11 @@ def _volume_flow_page(stock, window: int, *, wait: bool = False) -> dict:
     from app.services.volume_flow.detail import public
     from app.services.volume_flow.headline import headline
     from app.synthesis.worker import get_store
+    from app.tools.stock import is_hk
+
+    # 港股没有 A 股同口径主力资金流；先短路，避免 load_aligned 空日线后误报「没有查到日线」
+    if is_hk(stock):
+        raise RuntimeError(f"{stock.ts_code} 是港股，暂无与 A 股相同的资金流数据")
 
     aligned = load_aligned(stock)
     payload = build_detail(stock, window, aligned=aligned, today=date.today())
