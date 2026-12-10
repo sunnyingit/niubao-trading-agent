@@ -811,6 +811,27 @@ def _gainers(board: dict | None, members: list[dict], day: str, limit: int = 3) 
     return out[:limit]
 
 
+def _losers(members: list[dict], day: str, limit: int = 3) -> list[dict]:
+    """当日领跌：成分跌幅靠前（有涨跌幅的才参与排序）。"""
+    daily = {str(row.get("ts_code") or ""): tape.num(row.get("pct_chg")) for row in (tape._daily_rows(day) or [])}
+    ranked = sorted(
+        ((daily.get(m["ts_code"]), m["name"], m["ts_code"]) for m in members if daily.get(m["ts_code"]) is not None),
+        key=lambda item: (item[0] is None, item[0] or 0),
+    )
+    out: list[dict] = []
+    seen: set[str] = set()
+    for pct, name, code in ranked:
+        if len(out) >= limit:
+            break
+        code = _norm_stock_code(code)
+        key = code or name
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": name, "ts_code": code, "pct": pct, "role": "领跌" if len(out) == 0 else "成分"})
+    return out[:limit]
+
+
 def _leaders(members: list[dict], day: str, limit: int = 3) -> list[dict]:
     """真正的龙头：成分里流通市值最大的几只（剔除 ST）。"""
     mvs = _circ_mv_map(day)
@@ -886,8 +907,9 @@ def popup(name: str, today: date | None = None, row: dict | None = None) -> dict
     names = _fund_names(today)
     etfs = [{"code": code, "name": names.get(code) or code} for code in meta.get("etfs") or []]
     day, board, members = _board_members(meta, today)
-    gainers = _gainers(board, members, day)
-    leaders = _leaders(members, day)
+    gainers = _gainers(board, members, day, limit=20)
+    losers = _losers(members, day, limit=20)
+    leaders = _leaders(members, day, limit=20)
     return {
         "name": name,
         "group": meta["group"],
@@ -908,6 +930,7 @@ def popup(name: str, today: date | None = None, row: dict | None = None) -> dict
         "chart": chart,
         "etfs": etfs,
         "gainers": gainers,
+        "losers": losers,
         "leaders": leaders,
         "note": (
             "钱看 ETF 净申购÷规模" if meta["source"] == "etf"

@@ -37,6 +37,25 @@ class SelectOfficialTest(unittest.TestCase):
         self.assertEqual([row["source_name"] for row in mixed[:3]], ["证监会", "央行", "统计局"])
         self.assertNotIn("证监会召开例行新闻发布会", [row["title"] for row in mixed])
 
+    def test_keeps_market_meetings(self):
+        now = datetime(2026, 12, 8)
+        rows = [
+            {"title": "国常会研究资本市场改革", "time": "2026-12-07", "url": "http://a"},
+            {"title": "国务院常务会议部署证券工作", "time": "2026-12-06", "url": "http://b"},
+            {"title": "国务院发布关于资本市场的意见", "time": "2026-12-05", "url": "http://c"},
+            {"title": "中共中央政治局会议研究经济工作", "time": "2026-12-04", "url": "http://d"},
+            {"title": "中央经济工作会议在北京举行", "time": "2026-12-03", "url": "http://e"},
+            {"title": "证监会召开例行新闻发布会", "time": "2026-12-07", "url": "http://f"},
+        ]
+        out = select_official(rows, now, days=20, limit=8)
+        got = {row["title"]: row["source_name"] for row in out}
+        self.assertEqual(got["国常会研究资本市场改革"], "国常会")
+        self.assertEqual(got["国务院常务会议部署证券工作"], "国常会")
+        self.assertEqual(got["国务院发布关于资本市场的意见"], "国务院")
+        self.assertEqual(got["中共中央政治局会议研究经济工作"], "政治局")
+        self.assertEqual(got["中央经济工作会议在北京举行"], "中央经济工作会议")
+        self.assertNotIn("证监会召开例行新闻发布会", got)
+
 
 class HoldingNewsTest(unittest.TestCase):
     def test_merges_recent_notices_per_stock(self):

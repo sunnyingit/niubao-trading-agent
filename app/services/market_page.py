@@ -45,6 +45,54 @@ def _pct(value, digits: int = 1) -> str:
     return f"{value * 100:+.{digits}f}%"
 
 
+def _desk_piece(value, signed: bool = False) -> str:
+    """亿元收成一个短数字，如 1.56万亿、−46亿。没有数就留空，不写占位。"""
+    if value is None:
+        return ""
+    number = float(value)
+    sign = ""
+    if signed:
+        if number > 0:
+            sign = "+"
+        elif number < 0:
+            sign = "−"
+    elif number < 0:
+        sign = "−"
+    amount = abs(number)
+    if amount >= 10000:
+        body = f"{amount / 10000:.2f}万亿"
+    elif amount >= 100:
+        body = f"{round(amount)}亿"
+    else:
+        body = f"{amount:.1f}".rstrip("0").rstrip(".") + "亿"
+    return sign + body
+
+
+def _desk_figures(parts: dict) -> dict:
+    """作战室大盘复盘用的四个短数字：成交额、融资余额、融资净买入、融券余额。"""
+    turn = parts.get("turnover") or {}
+    series = [point for point in (turn.get("series") or []) if point.get("value") is not None]
+    amount = series[-1]["value"] if series else turn.get("amount")
+    delta = (series[-1]["value"] - series[-2]["value"]) if len(series) >= 2 else None
+    volume = _desk_piece(amount)
+    if volume and delta is not None:
+        volume += "(" + _desk_piece(delta, signed=True) + ")"
+    margin = parts.get("margin") or {}
+    short = margin.get("short")
+    if short is None and parts.get("_day") and margin.get("date"):
+        try:
+            from app.services.market_tape import latest_short_balance
+            short = latest_short_balance(margin.get("date"))
+        except Exception:
+            short = None
+    return {
+        "volume": volume,
+        "margin_balance": _desk_piece(margin.get("balance")),
+        "margin_net": _desk_piece(margin.get("net"), signed=True),
+        "short_balance": _desk_piece(short),
+    }
+
+
 def _yi(value, signed: bool = False) -> str:
     if value is None:
         return "没有"
@@ -2738,6 +2786,7 @@ def summarize(parts: dict, day: date) -> dict:
         "sectors": sectors,
         "watch": {"rows": parts["watch"], "scope": "动作词由「板块结论 × 个股判断」按规则生成，不是买卖指令；只读已有判断，不在这里批量发起诊断"},
         "ages": {"turnover": _age((parts["turnover"] or {}).get("date", ""), day, previous), "etf": _age((parts["etf"] or {}).get("latest_date", ""), day, previous)},
+        "desk": _desk_figures(parts),
     }
 
 
