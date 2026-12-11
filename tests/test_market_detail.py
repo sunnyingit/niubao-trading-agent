@@ -15,7 +15,8 @@ def test_project_facts_from_summary():
     summary = {
         "today": "2026-11-08",
         "generated_at": "2026-11-08 15:00",
-        "indexes": [{"name": "上证指数", "pct": 1.2}],
+        "dates": {"quote": "2026-11-08", "money": "2026-11-08"},
+        "indexes": [{"name": "上证指数", "pct": 1.2, "date": "2026-11-08"}],
         "conclusion": {
             "level": "顺风",
             "tilt": "",
@@ -35,11 +36,44 @@ def test_project_facts_from_summary():
     }
     facts = project_facts(summary)
     ids = {f["id"] for f in facts}
+    assert "mk.tape.as_of" in ids
     assert "mk.conclusion.level" in ids
     assert "mk.signal.money" in ids
     assert "mk.sector.headline" in ids
     assert any("顺风" in f["text"] for f in facts)
     assert any("+1.2%" in f["text"] for f in facts)
+
+
+def test_tape_as_of_prefers_quote_not_calendar():
+    from app.services.market_detail import _tape_as_of
+
+    assert _tape_as_of({
+        "today": "2026-12-10",
+        "dates": {"quote": "2026-12-09", "money": "2026-12-09"},
+        "indexes": [{"date": "2026-12-09"}],
+    }) == "2026-12-09"
+
+
+def test_build_detail_review_as_of_uses_quote(monkeypatch):
+    from app.services import market_detail
+
+    monkeypatch.setattr(market_detail.market_page, "build_summary", lambda: {
+        "today": "2026-12-10",
+        "generated_at": "2026-12-10 17:40",
+        "dates": {"quote": "2026-12-09", "money": "2026-12-09"},
+        "indexes": [{"name": "上证指数", "pct": -0.9, "date": "2026-12-09"}],
+        "conclusion": {"level": "中性", "tilt": "偏多", "headline": "", "action": "", "gate_text": "", "signals": []},
+        "sectors": {},
+        "money": {},
+        "team": {},
+        "mood": {},
+        "analyst": {},
+    })
+    got = market_detail.build_detail()
+    assert got["review"]["as_of"] == "2026-12-09"
+    assert got["meta"]["today"] == "2026-12-09"
+    assert got["meta"]["calendar_today"] == "2026-12-10"
+    assert any(f["id"] == "mk.tape.as_of" and "12-09" in f["text"] for f in got["review"]["facts"])
 
 
 def test_project_facts_tape_streak_and_money():
@@ -233,25 +267,25 @@ def test_sector_board_extra_names_money_and_heat():
     assert "在出：没有" in text
 
 
-def test_format_hot_lists_eight_names():
+def test_format_hot_lists_names():
     from app.services.market_detail import format_hot
 
     got = format_hot({
         "date": "2026-12-07",
-        "lead_note": "在攻的每个板块先放市值最大的两只",
-        "leaders": [{
-            "name": "贵州茅台", "ts_code": "600519.SH", "sector": "食品饮料", "role": "龙头",
+        "inflow": [{
+            "name": "贵州茅台", "ts_code": "600519.SH", "sector": "食品饮料",
             "flow": {"1": 11.12, "3": 7.47, "5": 1.31}, "pct1": 1.31, "pct3": 3.2,
         }],
-        "inflow": [], "outflow": [], "accel_in": [], "accel_out": [],
+        "outflow": [], "accel_in": [], "accel_out": [],
         "vee": [], "board_in": [], "board_out": [],
         "note": "大单是超大单加大单。",
     })
     assert got["part"] == "hot"
     assert "贵州茅台(600519.SH)" in got["text"]
     assert "1日+11.12亿" in got["text"]
-    assert "大单入：没有" in got["text"]
-    assert got["lists"]["leaders"][0]["flow"]["1"] == 11.12
+    assert "大单出：没有" in got["text"]
+    assert got["lists"]["inflow"][0]["flow"]["1"] == 11.12
+    assert "leaders" not in got["lists"]
 
 
 def test_format_limit_pool_names_up_and_down():

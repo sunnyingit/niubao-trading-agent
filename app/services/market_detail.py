@@ -12,8 +12,24 @@ from app.services import market_page
 PARTS = ("fund", "team", "sector", "mood", "cal", "macro", "topflow", "limits", "hot")
 
 
+def _tape_as_of(summary: dict) -> str:
+    """复盘标题用实际行情日，不用日历「今天」。盘后今日行未齐时会停在上一交易日。"""
+    dates = summary.get("dates") if isinstance(summary.get("dates"), dict) else {}
+    for key in ("quote", "money"):
+        value = str((dates or {}).get(key) or "").strip()
+        if len(value) >= 10:
+            return value[:10]
+    indexes = summary.get("indexes") if isinstance(summary.get("indexes"), list) else []
+    if indexes and isinstance(indexes[0], dict):
+        value = str(indexes[0].get("date") or "").strip()
+        if len(value) >= 10:
+            return value[:10]
+    return str(summary.get("today") or "").strip()[:10]
+
+
 def build_detail(stock: Any | None = None) -> dict:
     summary = market_page.build_summary()
+    tape_day = _tape_as_of(summary)
     facts = project_facts(summary)
     concl = summary.get("conclusion") if isinstance(summary.get("conclusion"), dict) else {}
     sectors = summary.get("sectors") if isinstance(summary.get("sectors"), dict) else {}
@@ -24,12 +40,14 @@ def build_detail(stock: Any | None = None) -> dict:
         "status": "ok",
         "review_state": "ok",
         "meta": {
-            "as_of": summary.get("generated_at") or summary.get("today") or "",
+            "as_of": tape_day or summary.get("generated_at") or summary.get("today") or "",
             "state": "ok",
-            "today": summary.get("today") or "",
+            "today": tape_day or summary.get("today") or "",
+            "calendar_today": summary.get("today") or "",
+            "generated_at": summary.get("generated_at") or "",
         },
         "review": {
-            "as_of": summary.get("today") or "",
+            "as_of": tape_day or summary.get("today") or "",
             "facts": facts,
             "items": [],
             "missing": [],
@@ -96,6 +114,13 @@ def build_reply(part: str, **kwargs) -> dict:
 
 def project_facts(summary: dict) -> list[dict]:
     facts: list[dict] = []
+    tape_day = _tape_as_of(summary)
+    calendar = str(summary.get("today") or "").strip()[:10]
+    if tape_day:
+        stamp = f"行情截至 {tape_day[5:] if len(tape_day) >= 10 else tape_day}"
+        if calendar and calendar != tape_day:
+            stamp += f"（自然日 {calendar[5:] if len(calendar) >= 10 else calendar}，当日收盘数据尚未齐）"
+        facts.append(_fact("mk.tape.as_of", "行情日期", "日期", stamp))
     concl = summary.get("conclusion") if isinstance(summary.get("conclusion"), dict) else {}
     level = str(concl.get("level") or "")
     tilt = str(concl.get("tilt") or "")
@@ -610,26 +635,19 @@ def _sector_bit(row: dict, days: int) -> str:
 
 
 def reply_hot() -> dict:
-    """热门股票八个名单。在攻龙头跟板块卡上正在展示的在攻名单。"""
-    names: list[str] | None = None
-    try:
-        tab = market_page.build_tab("sector")
-        rising = ((tab.get("boards") or {}) if isinstance(tab, dict) else {}).get("rising") or []
-        names = [str(row.get("name") or "") for row in rising if isinstance(row, dict) and row.get("name")]
-    except Exception:
-        names = None
+    """热门股票资金名单。"""
     from app.services.market_hot import card
 
-    body = card(sectors=names) if names is not None else card()
+    body = card()
     return format_hot(body if isinstance(body, dict) else {})
 
 
 _HOT_LISTS = (
-    ("leaders", "在攻龙头"),
     ("inflow", "大单入"),
     ("outflow", "大单出"),
     ("accel_in", "加速入"),
     ("accel_out", "加速出"),
+    ("surge", "放量强吸"),
     ("vee", "V型"),
     ("board_in", "连板入"),
     ("board_out", "连板出"),
@@ -641,12 +659,10 @@ def format_hot(body: dict) -> dict:
     lists = {}
     lines = []
     for key, label in _HOT_LISTS:
-        rows = [row for row in (body.get(key) or []) if isinstance(row, dict)][:12]
+        rows = [row for row in (body.get(key) or []) if isinstance(row, dict)][:20]
         items = [_hot_item(row) for row in rows]
         lists[key] = items
         line = _name_line(label, [_hot_bit(item) for item in items[:8]])
-        if key == "leaders" and body.get("lead_note"):
-            line = str(body["lead_note"]) + "。" + line
         facts.append(_fact(f"mk.hot.{key}", label, "热门股票", line))
         lines.append(line)
     note = str(body.get("note") or "大单是超大单加大单；加速再加中单。单位亿元。")
@@ -676,6 +692,9 @@ def _hot_item(row: dict) -> dict:
         "flow": {str(n): flow.get(str(n), flow.get(n)) for n in (1, 3, 5)},
         "pct1": row.get("pct1"),
         "pct3": row.get("pct3"),
+        "vol_x": row.get("vol_x"),
+        "net_rate": row.get("net_rate"),
+        "pct": row.get("pct"),
     }
 
 
@@ -694,8 +713,14 @@ def _hot_bit(item: dict) -> str:
             bits.append(f"{n}日" + _signed_num(value, 2) + "亿")
     if isinstance(item.get("pct1"), (int, float)):
         bits.append("近1日" + _signed_points(item["pct1"]))
+    elif isinstance(item.get("pct"), (int, float)):
+        bits.append("涨" + _signed_points(item["pct"]))
     if isinstance(item.get("pct3"), (int, float)):
         bits.append("近3日" + _signed_points(item["pct3"]))
+    if isinstance(item.get("vol_x"), (int, float)):
+        bits.append(f"放量{float(item['vol_x']):.1f}倍")
+    if isinstance(item.get("net_rate"), (int, float)):
+        bits.append("净流入率" + _signed_points(item["net_rate"]))
     return " ".join(bits)
 
 

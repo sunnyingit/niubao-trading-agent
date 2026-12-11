@@ -279,6 +279,31 @@ def _store_bundle(payload: dict, day: date, generation: int) -> dict:
     return payload
 
 
+def _bundle_tape_fresh(payload: dict) -> bool:
+    """收盘后若成交/宽度/涨跌停/指数仍停在上一交易日，不能当今天的复盘包。"""
+    from app.services.market_tape import _need_today_bar
+
+    token = str(payload.get("_day") or "")
+    end = token.replace("-", "")
+    if len(end) != 8 or not _need_today_bar(end):
+        return True
+    dates: list[str] = []
+    for key in ("turnover", "breadth", "limits"):
+        value = str((payload.get(key) or {}).get("date") or "").strip()
+        if value:
+            dates.append(value.replace("-", "")[:8])
+    rows = (payload.get("index") or {}).get("rows") or []
+    if rows and isinstance(rows[0], dict) and rows[0].get("date"):
+        dates.append(str(rows[0]["date"]).replace("-", "")[:8])
+    emotion = payload.get("emotion") or {}
+    last = emotion.get("last") if isinstance(emotion.get("last"), dict) else {}
+    if last.get("date"):
+        dates.append(str(last["date"]).replace("-", "")[:8])
+    if not dates:
+        return True
+    return all(day >= end for day in dates)
+
+
 def _bundle_ok(payload: dict | None) -> bool:
     """结论窗口改过之后，旧缓存里的板块分数不能再当今天的结果。"""
     if not payload:
@@ -290,7 +315,9 @@ def _bundle_ok(payload: dict | None) -> bool:
     unlock = payload.get("unlock") or {}
     if unlock.get("count") and "by_day" not in unlock:
         return False
-    return sectors.get("conclusion_days") == market_sector.CONCLUSION_DAYS
+    if sectors.get("conclusion_days") != market_sector.CONCLUSION_DAYS:
+        return False
+    return _bundle_tape_fresh(payload)
 
 
 def bundle(today: date | None = None) -> dict:

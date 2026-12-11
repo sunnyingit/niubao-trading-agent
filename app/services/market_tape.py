@@ -1405,6 +1405,11 @@ def invalidate_today_series(today: date | None = None) -> None:
     cache.delete(f"market_tape:turnover:total:{_ymd(day)}")
     cache.delete(f"market_tape:holdidx:{start}:{end}")
     cache.delete(f"market_tape:holdidx:{start}")
+    # 涨跌家数 / 涨跌停按日缓存：今日空结果不落盘，但仍清一下避免脏命中
+    cache.delete(f"market_tape:daily:{end}")
+    cache.delete(f"market_tape:limit:{end}")
+    cache.delete_prefix("market_tape:idx:")
+    cache.delete_prefix("market_tape:idxb:")
     # 国家队 / 板块共用的 ETF 份额与日线：按前缀清，避免漏票
     cache.delete_prefix("market_tape:fdshare:")
     cache.delete_prefix("market_tape:fdbar:")
@@ -1849,14 +1854,20 @@ def _need_today_bar(end: str) -> bool:
 
 
 def _cached_through(name: str, end: str, fetch) -> list[dict]:
-    """日频序列：收盘后若最新日落后于 end，丢掉缓存再取一次。"""
+    """日频序列：收盘后若最新日落后于 end，丢掉缓存再取一次。
+
+    仍缺 end 时不把「只有昨天」的结果挂进短缓存，避免 10 分钟内把昨天当成今天。
+    """
     rows = _cached(name, fetch)
     if not _need_today_bar(end):
         return rows
     if _latest_trade_ymd(rows) >= end:
         return rows
     cache.delete(f"market_tape:{name}")
-    return _cached(name, fetch)
+    rows = _cached(name, fetch)
+    if _latest_trade_ymd(rows) < end:
+        cache.delete(f"market_tape:{name}")
+    return rows
 
 
 def _memory_or_disk(name: str, key: str):

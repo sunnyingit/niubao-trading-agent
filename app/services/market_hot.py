@@ -1,11 +1,11 @@
 """资金动向 · 热门股票。
 
-三块都用已有口径，不另造数：
-- 在攻龙头：在攻的每个板块，流通市值最大的两只，再加上当天领涨、还没出现过的两只（剔除 ST）
+资金名单都用已有口径，不另造数：
 - 大单：近 2 个交易日，超大单净额 + 大单净额。单位万元，对外写成亿元
 - 加速：今天的超大单 + 大单 + 中单，比前两个交易日的每天平均还多，或还少
 - 连板加速：2 板及以上，今天的超大单加大单比前两个交易日的每天平均还多，或还少。不含北交所、ST
 - V 型：前 3 个交易日每天收跌且累计至少跌 3%，当天至少涨 3%，成交额至少是这 3 天日均的 1.5 倍且不低于 1 亿元，当天超大单加大单净买进。不含北交所、ST
+- 放量强吸：当天涨≥3%，成交额≥前 30 日日均 3 倍且≥1 亿元，当天超大单+大单净流入且净流入率≥3%。不含北交所、ST
 """
 
 from __future__ import annotations
@@ -16,25 +16,30 @@ from zoneinfo import ZoneInfo
 from app.services import market_sector, market_tape as tape
 
 _ZONE = ZoneInfo("Asia/Shanghai")
-_TOP = 12
+_TOP = 20
 _VEE_DROP = 3.0       # 前 3 日累计跌幅至少这么多（百分点）
 _VEE_BOUNCE = 3.0     # 当天涨幅至少这么多（百分点）
 _VEE_VOL = 1.5        # 当天成交额至少是前 3 日日均的这么多倍
 _VEE_AMOUNT = 100_000 # 当天成交额下限，tushare daily.amount 单位是千元，10 万千元 = 1 亿元
+_SURGE_PCT = 3.0      # 当天涨幅至少这么多（百分点）
+_SURGE_VOL = 3.0      # 当天成交额至少是前 30 日日均的这么多倍
+_SURGE_VOL_DAYS = 30  # 放量均线窗口
+_SURGE_AMOUNT = 100_000  # 当天成交额下限，千元；1 亿元
+_SURGE_RATE = 3.0     # 大资金净流入占成交额至少这么多（百分点）
 _FLOW_FIELDS = "trade_date,ts_code,name,pct_change,close,buy_elg_amount,buy_lg_amount,buy_md_amount"
 
 
 def card(today: date | None = None, sectors: list[str] | None = None) -> dict:
     day = today or datetime.now(_ZONE).date()
     book, days = _book(day)
-    leaders, lead_note, leaders_state = _leaders(day, sectors)
     inflow, outflow = _rank(book, days)
     accel_in, accel_out = _accel(book, days)
     vee = _vee(book, days)
+    surge = _surge(book, days, day)
     boards, board_day = _boards(day)
     board_in, board_out = _board_accel(boards, book, days, board_day)
     mvs = market_sector._circ_mv_map(days[-1]) if days else {}
-    rows = leaders + inflow + outflow + accel_in + accel_out + vee + board_in + board_out
+    rows = inflow + outflow + accel_in + accel_out + vee + surge + board_in + board_out
     _fill_sectors(rows)
     _fill_streaks(rows)
     for row in rows:
@@ -43,17 +48,15 @@ def card(today: date | None = None, sectors: list[str] | None = None) -> dict:
     return {
         "date": tape._iso(dates[0]) if dates else "",
         "flow_days": [tape._iso(item) for item in days[-2:]],
-        "leaders": leaders,
-        "lead_note": lead_note,
-        "leaders_state": leaders_state,
         "inflow": inflow,
         "outflow": outflow,
         "accel_in": accel_in,
         "accel_out": accel_out,
         "vee": vee,
+        "surge": surge,
         "board_in": board_in,
         "board_out": board_out,
-        "note": "大单榜的资金是超大单净额加大单净额。加速入和加速出再把中单净额加进去。都按 1、3、5 个交易日累加，单位亿元。股价近 1 日是当天涨跌，近 3 日是收盘价相对 3 个交易日前。大单榜仍按近 2 日超大单加大单排序。",
+        "note": "大单榜的资金是超大单净额加大单净额。加速入和加速出再把中单净额加进去。放量强吸只要当天：涨≥3%、成交额≥前30日均3倍且≥1亿、超大单加大单净流入且净流入率≥3%。单位亿元。",
     }
 
 
@@ -119,7 +122,8 @@ def _hot_head(head: dict, sector: str) -> dict:
 
 
 def _book(day: date) -> tuple[dict, list[str]]:
-    """近 30 个有数的交易日。每天记下超大单+大单净额（万元）、收盘价和当天涨跌。"""
+    """近若干有数的交易日。每天记下超大单+大单净额（万元）、收盘价和当天涨跌。"""
+    # 资金榜用近端即可；放量强吸的 30 日成交额在 _surge 里另取
     candidates = tape.open_dates(day, 12)
     if not candidates:
         return {}, []
@@ -131,7 +135,7 @@ def _book(day: date) -> tuple[dict, list[str]]:
         ),
     )
     pairs = [(trade_date, rows) for trade_date, rows in zip(candidates, loaded) if rows]
-    pairs = pairs[-5:]
+    pairs = pairs[-6:]
     book: dict[str, dict] = {}
     for trade_date, rows in pairs:
         for row in rows or []:
@@ -240,6 +244,59 @@ def _vee(book: dict, days: list[str]) -> list[dict]:
         item["vol_x"] = round(today_amt / avg, 1)
         rows.append(item)
     rows.sort(key=lambda item: -(item.get("pct") if item.get("pct") is not None else -999))
+    return rows[:_TOP]
+
+
+def _surge(book: dict, days: list[str], asof: date | None = None) -> list[dict]:
+    """当天涨≥3%、成交额≥前30日均3倍且≥1亿、超大单+大单净流入且净流入率≥3%。"""
+    if not days:
+        return []
+    today = days[-1]
+    # 资金簿通常只有近几天；成交额均线另取 30 个交易日
+    prior = days[:-1][-_SURGE_VOL_DAYS:]
+    if len(prior) < _SURGE_VOL_DAYS:
+        opens = tape.open_dates(asof or datetime.now(_ZONE).date(), _SURGE_VOL_DAYS + 6)
+        if today in opens:
+            idx = opens.index(today)
+            prior = opens[max(0, idx - _SURGE_VOL_DAYS):idx]
+        else:
+            prior = [d for d in opens if d < today][-_SURGE_VOL_DAYS:]
+    if len(prior) < _SURGE_VOL_DAYS:
+        return []
+    amounts = _amounts(prior + [today])
+    rows = []
+    for code, slot in book.items():
+        if today not in slot:
+            continue
+        info = slot[today]
+        pct = info.get("pct")
+        net = float(info.get("net") or 0)
+        if pct is None or pct < _SURGE_PCT:
+            continue
+        if net <= 0:
+            continue
+        today_amt = (amounts.get(today) or {}).get(code)
+        prev_amts = [(amounts.get(day) or {}).get(code) for day in prior]
+        if today_amt is None or today_amt < _SURGE_AMOUNT:
+            continue
+        if any(amt is None or amt <= 0 for amt in prev_amts):
+            continue
+        avg = sum(prev_amts) / len(prev_amts)
+        if today_amt < _SURGE_VOL * avg:
+            continue
+        # moneyflow_dc 净额单位万元；daily.amount 单位千元 → 净流入率 = 净额(元)/成交额(元)
+        rate = net * 1000.0 / today_amt
+        if rate < _SURGE_RATE:
+            continue
+        item = _flow_item(code, net, info)
+        item["vol_x"] = round(today_amt / avg, 1)
+        item["net_rate"] = round(rate, 2)
+        rows.append(item)
+    rows.sort(key=lambda item: (
+        -(item.get("net_rate") if item.get("net_rate") is not None else -999),
+        -(item.get("amount_yi") if item.get("amount_yi") is not None else -999),
+        -(item.get("pct") if item.get("pct") is not None else -999),
+    ))
     return rows[:_TOP]
 
 
