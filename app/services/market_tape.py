@@ -21,6 +21,7 @@ PARTS = (
 )
 _ZONE = ZoneInfo("Asia/Shanghai")
 _TTL = 6 * 3600
+_SHORT_BALANCE: dict[str, float | None] = {}
 
 # 宽基名单与国家队 BROAD 对齐。大盘/中小盘/科创创业只用于市场资金里的分组展示。
 # 份额用 fund_share，价格和成交用 fund_daily。净申购金额 = 份额变化 × 收盘价。
@@ -47,6 +48,7 @@ ETF_BOOK = (
 _INDEXES = (
     ("000001.SH", "上证指数"),
     ("000300.SH", "沪深300"),
+    ("000905.SH", "中证500"),
     ("000852.SH", "中证1000"),
     ("399006.SZ", "创业板指"),
 )
@@ -743,18 +745,22 @@ def _margin_level_series(days: list[str], by_day: dict) -> list[dict]:
 
 def format_margin(rows: list[dict], turnover: float | None = None) -> dict:
     by_day: dict[str, dict] = {}
+    seen_short = False
     for row in rows:
         day = _ymd(row.get("trade_date"))
         if len(day) < 8:
             continue
-        slot = by_day.setdefault(day, {"rzye": 0.0, "rzmre": 0.0, "rzche": 0.0, "ex": set()})
+        slot = by_day.setdefault(day, {"rzye": 0.0, "rzmre": 0.0, "rzche": 0.0, "rqye": 0.0, "ex": set()})
         exchange = str(row.get("exchange_id") or "")
         if exchange:
             slot["ex"].add(exchange)
-        for key in ("rzye", "rzmre", "rzche"):
+        for key in ("rzye", "rzmre", "rzche", "rqye"):
             value = _num(row.get(key))
-            if value is not None:
-                slot[key] += value
+            if value is None:
+                continue
+            slot[key] += value
+            if key == "rqye":
+                seen_short = True
     # 北交所余额很小。只来了沪市+北交所时不能当成全市场，否则余额会腰斩。
     days = sorted(
         day for day, slot in by_day.items()
@@ -795,6 +801,7 @@ def format_margin(rows: list[dict], turnover: float | None = None) -> dict:
         "buy": latest["rzmre"] / 1e8,
         "repay": latest["rzche"] / 1e8,
         "net": net / 1e8,
+        "short": (latest["rqye"] / 1e8) if seen_short else None,
         "share": share,
         "pctile": _pctile([by_day[day]["rzye"] for day in days[-240:]], latest["rzye"]),
         # 与判定同源：融资余额日变化率的 1 日 Mz（不是余额水平，也不是当日净买入）
@@ -1411,6 +1418,33 @@ def _etf(today: date) -> dict:
     return _from("etf", body)
 
 
+def latest_short_balance(trade_date: str) -> float | None:
+    """全市场融券余额，单位亿元。只读已经公布的那一天，没有 rqye 就不编。"""
+    day = str(trade_date or "").replace("-", "")
+    if len(day) != 8:
+        return None
+    if day in _SHORT_BALANCE:
+        return _SHORT_BALANCE[day]
+    try:
+        rows = _cached(f"margin_rqye:{day}", lambda: _pro().margin(trade_date=day))
+    except Exception:
+        _SHORT_BALANCE[day] = None
+        return None
+    total = 0.0
+    seen = False
+    for row in rows or []:
+        exchange = str(row.get("exchange_id") or "")
+        if exchange and exchange not in ("SSE", "SZSE"):
+            continue
+        value = _num(row.get("rqye"))
+        if value is None:
+            continue
+        seen = True
+        total += value
+    _SHORT_BALANCE[day] = (total / 1e8) if seen else None
+    return _SHORT_BALANCE[day]
+
+
 def _margin(today: date) -> dict:
     start = _ymd_offset(today, 400)
     rows = _cached(f"margin:{start}", lambda: _pro().margin(start_date=start, end_date=_ymd(today)))
@@ -1621,14 +1655,16 @@ def _limits(today: date) -> dict:
 
 def _index(today: date) -> dict:
     start = _ymd_offset(today, 200)
+    end = _ymd(today)
     bars = {}
     basics = {}
     for code, _name in _INDEXES:
-        bars[code] = _cached(f"idx:{code}:{start}", lambda c=code: _pro().index_daily(
-            ts_code=c, start_date=start, end_date=_ymd(today), fields="trade_date,close,pct_chg",
+        # 键带 end + _cached_through：盘后补到今日行时丢掉「只有昨天」的缓存
+        bars[code] = _cached_through(f"idx:{code}:{start}:{end}", end, lambda c=code: _pro().index_daily(
+            ts_code=c, start_date=start, end_date=end, fields="trade_date,close,pct_chg",
         ))
-        basic_rows = _cached(f"idxb:{code}:{start}", lambda c=code: _pro().index_dailybasic(
-            ts_code=c, start_date=start, end_date=_ymd(today), fields="trade_date,pe_ttm,pb",
+        basic_rows = _cached_through(f"idxb:{code}:{start}:{end}", end, lambda c=code: _pro().index_dailybasic(
+            ts_code=c, start_date=start, end_date=end, fields="trade_date,pe_ttm,pb",
         ))
         if basic_rows:
             basics[code] = sorted(basic_rows, key=lambda row: _ymd(row.get("trade_date")))[-1]
@@ -1787,7 +1823,7 @@ def _memory_ttl(name: str) -> float:
     if name.startswith("discl:"):
         return _TTL
     # 滚到「今天」的序列盘后还会补行，短一点，避免上午的昨日截止缓存挂到晚上
-    rolling = ("turnover:", "indexpx:", "fdshare:", "fdbar:", "holdidx:")
+    rolling = ("turnover:", "indexpx:", "idx:", "idxb:", "fdshare:", "fdbar:", "holdidx:")
     if tail == today and name.startswith(rolling):
         return 10 * 60
     return 7 * 24 * 3600

@@ -51,9 +51,31 @@ class KlineTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             kl.kline("000001.SH", "year")
 
+    def test_hk_bars_prefer_tencent_quotes(self):
+        rows = [{"d": "2026-12-08", "o": 340.0, "h": 352.0, "l": 338.0, "c": 349.0, "v": 100.0}]
+        with patch.object(kl, "_tencent_hk_bars", return_value=rows), patch.object(kl.cache, "get", return_value=None), patch.object(kl.cache, "set"):
+            out = kl.daily_bars("00700.HK", "day")
+        self.assertEqual(out[0]["c"], 349.0)
+
+    def test_hk_bars_fall_back_to_hk_daily(self):
+        import pandas as pd
+
+        frame = pd.DataFrame([{"trade_date": "20261201", "open": 100, "high": 110, "low": 90, "close": 105, "vol": 20}])
+
+        class Pro:
+            def hk_daily(self, **kw):
+                self.kw = kw
+                return frame
+
+        pro = Pro()
+        with patch.object(kl, "_tencent_hk_bars", return_value=[]), patch.object(kl.cache, "get", return_value=None), patch.object(kl.cache, "set"), patch("app.tools.tushare_client.get_pro", return_value=pro):
+            rows = kl.daily_bars("00700.HK", "day")
+        self.assertEqual(pro.kw["ts_code"], "00700.HK")
+        self.assertEqual(rows[0]["c"], 105.0)
+
     def test_kind_by_code_shape(self):
-        self.assertEqual([kl.kind_of(c) for c in ("000688.SH", "399989.SZ", "930050.CSI", "801080.SI", "600519.SH", "000001.SZ")],
-                         ["index", "index", "index", "index", "stock", "stock"])
+        self.assertEqual([kl.kind_of(c) for c in ("000688.SH", "399989.SZ", "930050.CSI", "801080.SI", "600519.SH", "000001.SZ", "00700.HK")],
+                         ["index", "index", "index", "index", "stock", "stock", "hk"])
 
 
 class SearchTest(unittest.TestCase):
@@ -83,13 +105,21 @@ class SearchTest(unittest.TestCase):
         self.assertIn("000001.SH", codes)
         self.assertIn("510300.SH", codes)
 
-    def test_stock_search_keeps_only_a_shares(self):
-        rows = [{"ts_code": "600519.SH", "code": "600519", "name": "贵州茅台", "industry": "白酒"},
-                {"ts_code": "00700.HK", "code": "00700", "name": "腾讯控股", "industry": None}]
-        with patch("app.synthesis.quotes.search", return_value=rows):
-            out = kl.search("茂", "stock")
-        self.assertEqual([r["ts_code"] for r in out], ["600519.SH"])
-        self.assertEqual(out[0]["kind"], "stock")
+    def test_stock_search_puts_a_shares_ahead_of_hk(self):
+        a = [
+            {"ts_code": "600519.SH", "symbol": "600519", "name": "贵州茅台", "industry": "白酒"},
+            {"ts_code": "002050.SZ", "symbol": "002050", "name": "三花智控", "industry": "汽车"},
+        ]
+        hk = [
+            {"ts_code": "00700.HK", "symbol": "00700", "name": "腾讯控股", "industry": None},
+            {"ts_code": "02050.HK", "symbol": "02050", "name": "三花智控", "industry": None},
+        ]
+        with patch("app.tools.stock._listed_stocks", return_value=a), patch("app.tools.stock._hk_stocks", return_value=hk):
+            self.assertEqual([r["ts_code"] for r in kl.search("茅台", "stock")], ["600519.SH"])
+            self.assertEqual(kl.search("腾讯", "stock")[0]["ts_code"], "00700.HK")
+            self.assertEqual(kl.search("腾讯", "stock")[0]["kind"], "hk")
+            self.assertEqual(kl.search("700", "stock")[0]["ts_code"], "00700.HK")
+            self.assertEqual([r["ts_code"] for r in kl.search("三花", "stock")], ["002050.SZ", "02050.HK"])
 
 
 class EndpointTest(unittest.TestCase):

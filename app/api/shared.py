@@ -138,7 +138,7 @@ def kline(ts_code: str):
 
 @bp.route("/kline-search", methods=["GET"])
 def kline_search():
-    """行情弹窗的搜索框：?q=关键字&kind=index|stock。index 搜指数和 ETF，stock 搜 A 股。"""
+    """行情弹窗的搜索框：?q=关键字&kind=index|stock。index 搜指数和 ETF，stock 搜 A 股和港股。"""
     from app.services import kline as kl
 
     kind = request.args.get("kind") or "index"
