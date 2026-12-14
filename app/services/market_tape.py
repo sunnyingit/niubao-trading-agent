@@ -1853,8 +1853,19 @@ def _need_today_bar(end: str) -> bool:
     return now.hour > 15 or (now.hour == 15 and now.minute >= 5)
 
 
+def _drop_tape_cache(name: str) -> None:
+    key = f"market_tape:{name}"
+    cache.delete(key)
+    try:
+        from app.services import market_disk
+
+        market_disk.drop(key)
+    except Exception:
+        pass
+
+
 def _cached_through(name: str, end: str, fetch) -> list[dict]:
-    """日频序列：收盘后若最新日落后于 end，丢掉缓存再取一次。
+    """日频序列：收盘后若最新日落后于 end，丢掉内存和磁盘缓存再取一次。
 
     仍缺 end 时不把「只有昨天」的结果挂进短缓存，避免 10 分钟内把昨天当成今天。
     """
@@ -1863,10 +1874,10 @@ def _cached_through(name: str, end: str, fetch) -> list[dict]:
         return rows
     if _latest_trade_ymd(rows) >= end:
         return rows
-    cache.delete(f"market_tape:{name}")
+    _drop_tape_cache(name)
     rows = _cached(name, fetch)
     if _latest_trade_ymd(rows) < end:
-        cache.delete(f"market_tape:{name}")
+        _drop_tape_cache(name)
     return rows
 
 

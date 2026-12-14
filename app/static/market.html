@@ -27,6 +27,7 @@
 #tapeZoom .cmp-box{display:flex;flex-direction:column}
 #tapeZoom .cmp-top,#tapeZoom .cmp-bar,#tapeZoom .cmp-legend,#tapeZoom .cmp-note{flex:none}
 #tapeZoom .cmp-chart{flex:1 1 auto;min-height:0;height:auto;position:relative;overflow:hidden}
+#tapeZoom .cmp-box.split .cmp-chart{overflow:auto;display:flex;flex-direction:column}
 #tapeZoom .cmp-chart svg{width:100%;height:100%}
 .trend-chart .al:hover .alhd rect,.trend-chart.dragging .alhd rect{fill:#b8650a}.trend-chart .al:hover .alband{opacity:.12}.trend-chart.dragging .alband{opacity:.2}
 .tma{border:1px solid #e3e6ec;background:var(--bg-card);border-radius:12px;padding:3px 9px;font-size:12px;font-weight:750;line-height:1.5}
@@ -493,16 +494,16 @@
 .cmp-split-btn{height:28px;padding:0 12px;border:1px solid #e3e6ec;border-radius:20px;background:var(--bg-card);color:var(--text-3);font-size:13px;font-weight:700;cursor:pointer}
 .cmp-split-btn.on{background:var(--pill-bg);border-color:var(--pill-bg);color:var(--pill-fg)}
 .cmp-box.split{width:100%}
-#tapeZoom .cmp-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;min-height:0}
-#tapeZoom .cmp-grid.one{grid-template-columns:1fr}
-#tapeZoom .cmp-pane{display:flex;flex-direction:column;min-width:0;border:1px solid #e6e9ef;border-radius:12px;padding:8px 10px 4px;background:var(--bg-card)}
+#tapeZoom .cmp-grid{display:grid;grid-template-columns:1fr 1fr;grid-auto-rows:minmax(200px,1fr);gap:12px;flex:1 1 auto;min-height:0;width:100%;height:100%}
+#tapeZoom .cmp-grid.one{grid-template-columns:1fr;grid-template-rows:1fr}
+#tapeZoom .cmp-grid.few{grid-template-rows:1fr}
+#tapeZoom .cmp-pane{display:flex;flex-direction:column;min-width:0;min-height:0;border:1px solid #e6e9ef;border-radius:12px;padding:8px 10px 4px;background:var(--bg-card)}
 #tapeZoom .cmp-pane h4{margin:0;font-size:13px;font-weight:700;display:flex;align-items:baseline;gap:8px;min-width:0}
-#tapeZoom .pane-head{display:flex;align-items:center;gap:8px;margin:0 0 4px}
+#tapeZoom .pane-head{display:flex;align-items:center;gap:8px;margin:0 0 4px;flex:none}
 #tapeZoom .pane-search{width:148px}
 #tapeZoom .pane-search input{height:28px;font-size:12px}
 #tapeZoom .cmp-pane h4 b{font-size:12px}
-#tapeZoom .pane-chart{position:relative;height:250px}
-#tapeZoom .cmp-grid.few .pane-chart{height:430px}
+#tapeZoom .pane-chart{position:relative;flex:1 1 auto;min-height:180px;height:auto}
 #tapeZoom .pane-chart svg{width:100%;height:100%}
 .cmp-bar{display:flex;align-items:center;gap:8px;margin:0 0 8px}
 .cmp-bar .cmp-lab{flex:none;width:28px;font-size:12px;font-weight:650;color:var(--text-4)}
@@ -545,6 +546,16 @@
 .cmp-menu button{display:flex;width:100%;text-align:left;border:0;background:var(--bg-card);padding:7px 10px;font-size:14px;color:var(--text-1)}
 .cmp-menu button small{margin-left:auto;color:var(--text-4)}
 .cmp-menu button:hover{background:var(--bg-subtle)}.cmp-menu button[hidden]{display:none}.zfind[hidden]{display:none!important}.cmp-menu .z-create{color:var(--blue);font-weight:700}
+.cmp-hist-h{padding:8px 10px 4px;font-size:12px;color:var(--text-4);font-weight:650}
+.cmp-hist-row{display:flex;align-items:stretch}
+.cmp-menu .cmp-hist-row>button[data-chit]{flex:1;min-width:0;width:auto}
+.cmp-hist-x{flex:none;width:32px;padding:0;border:0;background:transparent;color:var(--text-4);font-size:16px;line-height:1;cursor:pointer}
+.cmp-menu .cmp-hist-x{width:32px}
+.cmp-hist-x:hover{color:var(--up);background:var(--up-bg)}
+.addsugs .cmp-hist-h{width:100%;padding:0 0 4px}
+.addsugs .add-hist{display:inline-flex;align-items:center;gap:0;border:1px solid #dfe5ef;border-radius:20px;background:var(--blue-bg);overflow:hidden}
+.addsugs .add-hist .sug{border:0;border-radius:0;margin:0;background:transparent}
+.addsugs .add-hist .cmp-hist-x{width:28px;height:28px}
 .cmp-chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
 .cmp-chips span,.cmp-tools button{height:26px;padding:0 10px;border:1px solid #e3e6ec;border-radius:20px;background:var(--bg-card);font-size:13px;font-weight:700;color:var(--text-3)}
 .cmp-chips span{display:inline-flex;align-items:center;gap:6px}
@@ -2004,6 +2015,44 @@ try{
   if(kept.sel&&tapeSt.trend.extra.some(x=>x.id===kept.sel))tapeSt.trend.sel=kept.sel;
 }catch(e){}
 const tapeCache={};
+const TAPE_SEARCH_KEEP='cockpit-tape-search';
+const TAPE_SEARCH_MAX=10;
+function tapeSearchBag(){
+  try{
+    const raw=JSON.parse(localStorage.getItem(TAPE_SEARCH_KEEP)||'{}');
+    if(Array.isArray(raw))return {trend:raw};
+    return raw&&typeof raw==='object'?raw:{};
+  }catch(e){return {}}
+}
+function tapeSearchHist(which){
+  which=which||(cmp&&cmp.which)||'trend';
+  return (tapeSearchBag()[which]||[]).filter(r=>r&&r.id&&r.name).slice(0,TAPE_SEARCH_MAX);
+}
+function rememberTapeSearch(item, which){
+  if(!item||!item.id||!item.name)return;
+  which=which||(cmp&&cmp.which)||'trend';
+  const row={id:item.id,name:item.name,code:item.code||tapeSym(item.id)};
+  try{
+    const bag=tapeSearchBag();
+    const list=(bag[which]||[]).filter(r=>r&&r.id!==row.id);
+    list.unshift(row);
+    bag[which]=list.slice(0,TAPE_SEARCH_MAX);
+    localStorage.setItem(TAPE_SEARCH_KEEP,JSON.stringify(bag));
+  }catch(e){}
+}
+function forgetTapeSearch(id, which){
+  if(!id)return;
+  which=which||(cmp&&cmp.which)||'trend';
+  try{
+    const bag=tapeSearchBag();
+    bag[which]=(bag[which]||[]).filter(r=>r&&r.id!==id);
+    localStorage.setItem(TAPE_SEARCH_KEEP,JSON.stringify(bag));
+  }catch(e){}
+}
+function tapeHistMenuHtml(items, kind, pi){
+  if(!items.length)return '';
+  return '<div class="cmp-hist-h">最近搜过</div>'+items.map(r=>'<div class="cmp-hist-row"><button type="button" data-chit="'+esc(r.id)+'" data-cname="'+esc(r.name)+'" data-ckind="'+kind+'" data-pi="'+pi+'">'+esc(r.name)+'<small>'+esc(r.code||tapeSym(r.id))+'</small></button><button type="button" class="cmp-hist-x" data-histx="'+esc(r.id)+'" aria-label="忘掉">×</button></div>').join('');
+}
 let trendHolds=null,tapePack=null;
 function tapeSign(v){return v==null||isNaN(v)?'':(v>0?'+':'−')+Math.abs(Number(v)).toFixed(2)+'%'}
 function tapeCls(v){return v>0?'up':v<0?'down':''}
@@ -2260,8 +2309,17 @@ function openTapeZoom(which){
     box.innerHTML='<div class="modalbox cmp-box"><button type="button" class="close" data-x="1" aria-label="关闭"><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" d="M7 7l10 10M17 7L7 17"/></svg></button><div class="cmp-top"><h3>走势</h3><div class="cmp-ranges"></div><button type="button" class="cmp-split-btn" data-csplit="1">分屏</button></div><div class="cmp-bar"><span class="cmp-lab">观察</span><div class="cmp-search"><input data-cfind="watch" placeholder="换一只" autocomplete="off"><div class="cmp-menu"></div></div><div class="cmp-chips" data-slot="watch"></div><div class="cmp-tools"></div></div><div class="cmp-bar cmp-ref"><span class="cmp-lab">参照</span><div class="cmp-search"><input data-cfind="ref" placeholder="加参照" autocomplete="off"><div class="cmp-menu"></div></div><div class="cmp-chips" data-slot="ref"></div></div><div class="cmp-layout"><div class="cmp-main"><div class="cmp-chart"></div><div class="cmp-legend"></div></div><aside class="cmp-flow" hidden><div class="cmp-flow-h"><b>大资金跟踪</b><span>超大单 + 大单净流入 · 与左侧日期对齐</span></div><div class="cmp-flow-chart"></div><div class="cmp-flow-sum"></div></aside></div><p class="cmp-note">纵轴是这段时间的涨幅，起点是 0。两只按各自的起点比，谁涨得多可以直接看。</p></div>';
     box.addEventListener('click',e=>{
       if(e.target===box||e.target.closest('[data-x]')){closeTapeZoom(box);return}
+      const hx=e.target.closest('[data-histx]');
+      if(hx){
+        e.preventDefault();
+        forgetTapeSearch(hx.dataset.histx);
+        const inp=hx.closest('.cmp-search')&&hx.closest('.cmp-search').querySelector('[data-cfind]');
+        if(inp)showCmpMenu(inp);
+        return;
+      }
       const hit=e.target.closest('[data-chit]');
       if(hit){
+        if(hit.closest('.cmp-menu')){pickCmpMenu(hit);return}
         const item={id:hit.dataset.chit,name:hit.dataset.cname};
         if(hit.dataset.ckind==='pane'){replaceCmpPane(+hit.dataset.pi,item);return}
         if(cmp.split&&hit.dataset.ckind==='watch'){toggleCmpPane(item);return}
@@ -2277,13 +2335,16 @@ function openTapeZoom(which){
       if(rx){cmp.refs=cmp.refs.filter(r=>r.id!==rx.dataset.refx);paintCmp()}
     });
     box.addEventListener('input',e=>{if(e.target.dataset&&e.target.dataset.cfind)showCmpMenu(e.target)});
+    box.addEventListener('focusin',e=>{if(e.target.dataset&&e.target.dataset.cfind)showCmpMenu(e.target)});
     box.addEventListener('keydown',async e=>{
       if(e.key==='Escape'){closeTapeZoom(box);return}
       if(e.key!=='Enter'||!e.target.dataset||!e.target.dataset.cfind)return;
       e.preventDefault();
-      const q=e.target.value.trim();if(!q)return;
-      const items=await tapeSuggest(q,cmp.which);
+      const q=e.target.value.trim();
+      const hist=q?'':tapeSearchHist(cmp.which);
+      const items=q?await tapeSuggest(q,cmp.which):hist;
       if(!items[0])return;
+      rememberTapeSearch(items[0]);
       if(e.target.dataset.cfind==='pane'){replaceCmpPane(+e.target.dataset.pi,{id:items[0].id,name:items[0].name});return}
       chooseCmp(e.target.dataset.cfind,{id:items[0].id,name:items[0].name});
     });
@@ -2304,11 +2365,40 @@ async function tapeSuggest(q, which){
   const [a,b]=await Promise.all([get('/shared/kline-search?kind=index&q='+encodeURIComponent(q)),get('/shared/kline-search?kind=stock&q='+encodeURIComponent(q))]);
   const seen={};return [].concat(a.items||[],b.items||[]).filter(r=>r.ts_code&&!seen[r.ts_code]&&(seen[r.ts_code]=1)).slice(0,8).map(r=>({id:r.ts_code,name:r.name,code:tapeSym(r.ts_code)}));
 }
+function pickCmpMenu(hit){
+  if(!hit||!hit.dataset.chit)return;
+  const item={id:hit.dataset.chit,name:hit.dataset.cname};
+  rememberTapeSearch(item);
+  if(hit.dataset.ckind==='pane')replaceCmpPane(+hit.dataset.pi,item);
+  else if(cmp.split&&hit.dataset.ckind==='watch')toggleCmpPane(item);
+  else chooseCmp(hit.dataset.ckind,item);
+}
+function bindCmpMenu(menu, input){
+  if(!menu||menu._bound)return;
+  menu._bound=1;
+  menu.addEventListener('click',e=>{
+    const hx=e.target.closest('[data-histx]');
+    if(hx){e.preventDefault();e.stopPropagation();forgetTapeSearch(hx.dataset.histx);showCmpMenu(input);return}
+    const hit=e.target.closest('[data-chit]');
+    if(!hit)return;
+    e.stopPropagation();
+    pickCmpMenu(hit);
+  });
+}
 async function showCmpMenu(input){
-  const menu=input.parentNode.querySelector('.cmp-menu'), q=input.value.trim();
-  if(!q){menu.classList.remove('open');return}
-  let items=[];try{items=await tapeSuggest(q,cmp&&cmp.which)}catch(e){items=[]}
+  const menu=input.parentNode.querySelector('.cmp-menu');if(!menu)return;
+  bindCmpMenu(menu,input);
+  const q=input.value.trim();
   const kind=input.dataset.cfind, pi=input.dataset.pi||'';
+  const which=cmp&&cmp.which;
+  if(!q){
+    const hist=tapeSearchHist(which);
+    if(!hist.length){menu.classList.remove('open');menu.innerHTML='';return}
+    menu.innerHTML=tapeHistMenuHtml(hist,kind,pi);
+    menu.classList.add('open');
+    return;
+  }
+  let items=[];try{items=await tapeSuggest(q,which)}catch(e){items=[]}
   menu.innerHTML=items.length?items.map(r=>'<button type="button" data-chit="'+esc(r.id)+'" data-cname="'+esc(r.name)+'" data-ckind="'+kind+'" data-pi="'+pi+'">'+esc(r.name)+'<small>'+esc(r.code||'')+'</small></button>').join(''):'<div class="bempty">没有找到</div>';
   menu.classList.add('open');
 }
@@ -2343,7 +2433,7 @@ function toggleCmpPane(item){
   if(!cmp.panes)cmp.panes=[];
   const i=cmp.panes.findIndex(p=>p.id===item.id);
   if(i>=0){if(cmp.panes.length<=1){toast('分屏至少留一只');return}cmp.panes.splice(i,1)}
-  else{if(cmp.panes.length>=2){toast('分屏最多 2 只');return}cmp.panes.push(item)}
+  else{if(cmp.panes.length>=4){toast('分屏最多 4 只');return}cmp.panes.push(item)}
   paintCmp();
 }
 function addTapeLine(id,which,period){
@@ -2359,15 +2449,23 @@ async function paintCmp(){
   const shell=box.querySelector('.cmp-box');
   if(shell)shell.classList.toggle('split',!!cmp.split);
   const splitBtn=box.querySelector('[data-csplit]');
-  if(splitBtn)splitBtn.classList.toggle('on',!!cmp.split);
+  if(splitBtn){
+    splitBtn.classList.toggle('on',!!cmp.split);
+    if(!splitBtn._bound){
+      splitBtn._bound=1;
+      splitBtn.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();toggleCmpSplit()});
+    }
+  }
   box.querySelector('.cmp-ranges').innerHTML=[[60,'60日'],[120,'120日'],[250,'近一年']].map(([n,l])=>'<button type="button" data-crange="'+n+'"'+(cmp.n===n?' class="on"':'')+'>'+l+'</button>').join('');
   const holds=cmp.which==='trend'?await trendHoldList():[];
   const watches=holds.map(r=>({id:r.id,name:r.name}));
   if(cmp.watch&&!watches.some(r=>r.id===cmp.watch.id))watches.unshift({id:cmp.watch.id,name:cmp.watch.name});
   if(cmp.split&&cmp._seed){
     cmp._seed=0;
-    const next=watches.find(r=>!cmp.panes.some(p=>p.id===r.id));
-    if(next)cmp.panes.push(next);
+    watches.forEach(r=>{
+      if(cmp.panes.length>=4)return;
+      if(!cmp.panes.some(p=>p.id===r.id))cmp.panes.push({id:r.id,name:r.name});
+    });
   }
   const panes=cmp.split?(cmp.panes||[]):[];
   const onWatch=id=>cmp.split?panes.some(p=>p.id===id):cmp.watch&&id===cmp.watch.id;
@@ -2375,29 +2473,38 @@ async function paintCmp(){
   box.querySelector('.cmp-tools').innerHTML=TAPE_MA.map(([k,col])=>'<button type="button" data-cma="'+k+'"'+(cmp.ma[k]?' class="on"':'')+' style="color:'+(cmp.ma[k]?col:'#b4bac4')+'">MA'+k+'</button>').join('')+(cmp.split?'':'<button type="button" data-cline="1">画线</button>');
   box.querySelector('[data-slot="ref"]').innerHTML=cmp.refs.map((r,i)=>'<span style="border-color:'+REF_COLOR_SAFE(i)+';color:'+REF_COLOR_SAFE(i)+'">'+esc(r.name)+'<button type="button" data-refx="'+esc(r.id)+'" aria-label="移出">×</button></span>').join('')||'<span class="cmp-empty">还没有</span>';
   const note=box.querySelector('.cmp-note');
-  if(note)note.textContent=cmp.split?'每格是一只股票自己的涨幅，起点都是 0。每格右上角可以单独搜一只换掉这一格，最多 2 只。参照线会叠在每一格上。':'左侧是涨幅走势；右侧是观察标的的大资金净流入跟踪（A 股）。';
+  if(note)note.textContent=cmp.split?'每格是一只股票自己的涨幅，起点都是 0。点上面的持仓名字加减，每格右上角可以换一只，最多 4 只。参照线会叠在每一格上。':'左侧是涨幅走势；右侧是观察标的的大资金净流入跟踪（A 股）。';
   const chart=box.querySelector('.cmp-chart');
   cardBusy(chart,1);
   try{
     const targets=cmp.split?panes:[cmp.watch];
     const built=[];
+    const failed=[];
     for(const item of targets){
-      const watch=await tapeBars(cmp.which,item.id,'day');
+      if(!item||!item.id)continue;
+      let watch;
+      try{watch=await tapeBars(cmp.which,item.id,'day')}
+      catch(err){failed.push((item.name||item.id)+'：'+(err.message||'没取到'));continue}
       const all=watch.items||[], rows=all.slice(-cmp.n);
+      if(rows.length<2){failed.push((item.name||item.id)+'：K 线不够');continue}
       const refs=[];
       for(const r of cmp.refs){
         if(r.id===item.id)continue;
-        const d=await tapeBars(cmp.which,r.id,'day');
-        const bars=(d.items||[]).slice(-rows.length);
-        const b=bars[0]&&bars[0].c;
-        const pct=b?bars.map(x=>(x.c/b-1)*100):[];
-        while(pct.length<rows.length)pct.unshift(null);
-        refs.push({name:r.name,pct:pct.slice(-rows.length)});
+        try{
+          const d=await tapeBars(cmp.which,r.id,'day');
+          const bars=(d.items||[]).slice(-rows.length);
+          const b=bars[0]&&bars[0].c;
+          const pct=b?bars.map(x=>(x.c/b-1)*100):[];
+          while(pct.length<rows.length)pct.unshift(null);
+          refs.push({name:r.name,pct:pct.slice(-rows.length)});
+        }catch(err){}
       }
       const lines=cmp.split?[]:(tapeLines[item.id]||(tapeLines[item.id]=[]));
       const last=rows[rows.length-1], base=rows[0]&&rows[0].o, wp=base&&last?(last.c/base-1)*100:0;
       built.push({item,rows,all,refs,lines,wp});
     }
+    if(!built.length)throw new Error(failed[0]||'没有可画的走势');
+    if(failed.length)toast(failed[0]+(failed.length>1?' 等 '+failed.length+' 只没画上':''));
     if(cmp.split){
       chart.innerHTML='<div class="cmp-grid'+(built.length<=2?' few':'')+(built.length<2?' one':'')+'">'+built.map((p,i)=>'<section class="cmp-pane"><div class="pane-head"><h4>'+esc(p.item.name)+' <b class="'+tapeCls(p.wp)+'">'+tapeSign(p.wp)+'</b></h4><div class="cmp-search pane-search"><input data-cfind="pane" data-pi="'+i+'" placeholder="搜这只" autocomplete="off"><div class="cmp-menu"></div></div></div><div class="pane-chart" data-pane="'+esc(p.item.id)+'"></div></section>').join('')+'</div>';
       box.querySelector('.cmp-legend').innerHTML='';
@@ -2550,27 +2657,38 @@ function openTapeAdd(which,kind){
     box.innerHTML='<div class="modalbox"><button type="button" class="close" data-x="1" aria-label="关闭"><svg viewBox="0 0 24 24" width="15" height="15"><path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" d="M7 7l10 10M17 7L7 17"/></svg></button><h3>添加观察对象</h3><input class="addinput" id="tapeAddQ" placeholder="输入名称或代码"><div class="addsugs" id="tapeAddList"></div></div>';
     box.addEventListener('click',e=>{
       if(e.target===box||e.target.closest('[data-x]')){box.classList.remove('open');return}
+      const hx=e.target.closest('[data-histx]');
+      if(hx){forgetTapeSearch(hx.dataset.histx,box._which);fillTapeAdd();return}
       const b=e.target.closest('[data-topt]');if(!b)return;
       const st=tapeSt[box._which];
       const item={id:b.dataset.topt,name:b.dataset.name,pct:b.dataset.pct===''?null:Number(b.dataset.pct),extra:1,kind:box._kind,group:box._kind};
+      rememberTapeSearch({id:item.id,name:item.name},box._which);
       if(!st.extra.some(x=>x.id===item.id)&&!tapeFind(box._which,item.id))st.extra.push(item);
       st.sel=item.id;if(box._which==='trend')saveTrendKeep();if(box._which==='asset')saveAssetKeep();box.classList.remove('open');paintTape(box._which);
     });
     box.querySelector('#tapeAddQ').addEventListener('input',()=>fillTapeAdd());
+    box.querySelector('#tapeAddQ').addEventListener('focus',()=>fillTapeAdd());
     document.body.appendChild(box);
   }
   box._which=which;box._kind=kind;
   box.querySelector('h3').textContent=kind==='stock'?'添加股票':kind==='index'?'添加指数或 ETF':kind==='asset'?'添加资产':'添加外盘';
   box.querySelector('#tapeAddQ').value='';
-  box.querySelector('#tapeAddList').innerHTML='';
   box.classList.add('open');
+  fillTapeAdd();
   setTimeout(()=>box.querySelector('#tapeAddQ').focus(),0);
 }
 async function fillTapeAdd(){
   const box=document.getElementById('tapeAdd');if(!box||!box.classList.contains('open'))return;
   const q=box.querySelector('#tapeAddQ').value.trim();
   const list=box.querySelector('#tapeAddList');
-  if(!q){list.innerHTML='';return}
+  if(!q){
+    const hist=tapeSearchHist(box._which);
+    list.innerHTML=hist.length?('<div class="cmp-hist-h">最近搜过</div>'+hist.map(r=>{
+      const code=r.code||tapeSym(r.id);
+      return '<span class="add-hist"><button type="button" class="sug" data-topt="'+esc(r.id)+'" data-name="'+esc(r.name)+'" data-pct="">'+esc(r.name)+(code?' <small>'+esc(code)+'</small>':'')+'</button><button type="button" class="cmp-hist-x" data-histx="'+esc(r.id)+'" aria-label="忘掉">×</button></span>';
+    }).join('')):'';
+    return;
+  }
   try{
     const data=(box._which==='over'||box._which==='asset')?await get('/market/overseas/search?q='+encodeURIComponent(q)+(box._which==='asset'?'&scope=asset':'')):await get('/shared/kline-search?kind='+box._kind+'&q='+encodeURIComponent(q));
     const rows=(data.items||[]).slice(0,8);
