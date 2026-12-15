@@ -39,6 +39,7 @@ class ResolveUserIdTest(unittest.TestCase):
         self.assertTrue(is_personal_path("/api/v1/market/notifications"))
         self.assertTrue(is_personal_path("/api/v1/market/intel-groups"))
         self.assertTrue(is_personal_path("/api/v1/market/holding-news"))
+        self.assertTrue(is_personal_path("/api/v1/market/wish-news"))
         self.assertFalse(is_personal_path("/api/v1/market/official-news"))
         self.assertTrue(is_personal_path("/api/v1/market/intel-groups/3/items"))
         self.assertFalse(is_personal_path("/api/v1/market/summary"))
@@ -77,6 +78,9 @@ class HttpAuthTest(unittest.TestCase):
 
     def test_holdings_requires_user(self):
         self.assertEqual(self.client.get("/api/v1/holdings/summary").status_code, 401)
+
+    def test_wish_news_requires_user(self):
+        self.assertEqual(self.client.get("/api/v1/market/wish-news").status_code, 401)
 
     def test_holdings_with_header(self):
         with mock.patch("app.api.holdings.Data") as data_cls:

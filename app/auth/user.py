@@ -20,6 +20,7 @@ _PERSONAL_EXACT_OR_PREFIX = (
     "/api/v1/market/notifications",
     "/api/v1/market/intel-groups",
     "/api/v1/market/holding-news",
+    "/api/v1/market/wish-news",
 )
 
 # 综合判断 / 自选相关写读个人表

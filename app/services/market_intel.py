@@ -1,9 +1,9 @@
-"""市场情报的另外两栏：官方公告、持仓股票公告。
+"""市场情报的另外几栏：官方公告、持仓股票新闻、想买股票新闻。
 
 官方公告用「机构 + 主题」去搜，近 20 天。
 标题里要能认出证监会、交易所、央行、国常会、国务院、政治局、中央经济工作会议或统计局，
 并且撞上钱、供给、交易规则、宏观数据、会议或资本市场里的一个词。
-持仓公告按当前用户手里的股票，到交易所公告里各取最近几条。
+持仓 / 想买新闻按名单里的股票，到交易所公告里各取最近几条，再用股票名和所属板块搜新闻。
 """
 
 from __future__ import annotations
@@ -161,7 +161,7 @@ def _code(ts_code: str) -> str:
     return str(ts_code or "").split(".")[0]
 
 
-def _search_rows(keyword: str, label: str, ts_code: str, must: str, now: datetime, keep: int = 3) -> list[dict]:
+def _search_rows(keyword: str, label: str, ts_code: str, must: str, now: datetime, keep: int = 3, kind: str = "hold") -> list[dict]:
     """用关键词搜新闻，标题里要出现 must，并且落在近 20 天。"""
     from app.services.news import fetch_search_news
 
@@ -184,7 +184,7 @@ def _search_rows(keyword: str, label: str, ts_code: str, must: str, now: datetim
             continue
         seen.add(title)
         out.append({
-            "kind": "hold",
+            "kind": kind,
             "title": title,
             "url": str(row.get("url") or ""),
             "source_name": label,
@@ -198,12 +198,13 @@ def _search_rows(keyword: str, label: str, ts_code: str, must: str, now: datetim
     return out
 
 
-def build_holding(held: list[dict], limit: int = 12, now: datetime | None = None) -> dict:
-    """held 是 {ts_code, name, sector?}。公告之外，再用个股名和板块名各搜一轮。"""
+def build_holding(held: list[dict], limit: int = 12, now: datetime | None = None, kind: str = "hold") -> dict:
+    """held 是 {ts_code, name, sector?}。公告之外，再用个股名和板块名各搜一轮。持仓、想买共用。"""
     from app.services import announcements as ann
     from app.services.news import fetch_announcements
     from app.tools.stock import resolve_stock
 
+    kind = "wish" if kind == "wish" else "hold"
     limit = max(1, min(int(limit), 30))
     names = [str(row.get("name") or "").strip() for row in held if str(row.get("name") or "").strip()]
     now = now or datetime.now(_ZONE)
@@ -219,7 +220,7 @@ def build_holding(held: list[dict], limit: int = 12, now: datetime | None = None
         for item in enriched[-3:]:
             published = str(item.get("published_at") or "")
             out.append({
-                "kind": "hold",
+                "kind": kind,
                 "title": item.get("title") or "",
                 "url": item.get("url") or "",
                 "source_name": f"{name} {_code(stock.ts_code)}".strip(),
@@ -228,10 +229,10 @@ def build_holding(held: list[dict], limit: int = 12, now: datetime | None = None
                 "ts_code": stock.ts_code,
                 "channel": "notice",
             })
-        out.extend(_search_rows(name, f"{name} · 个股", stock.ts_code, name, now))
+        out.extend(_search_rows(name, f"{name} · 个股", stock.ts_code, name, now, kind=kind))
         sector = str(row.get("sector") or "").strip()
         if sector and sector not in {name, "其他"}:
-            out.extend(_search_rows(sector, f"{name} · {sector}", stock.ts_code, sector, now))
+            out.extend(_search_rows(sector, f"{name} · {sector}", stock.ts_code, sector, now, kind=kind))
         return out
 
     buckets: dict[str, list[dict]] = {}
@@ -278,9 +279,14 @@ def build_holding(held: list[dict], limit: int = 12, now: datetime | None = None
         if not moved:
             break
     items = picked
+    note = (
+        "想买清单的交易所公告，加上用股票名和所属板块搜到的新闻。"
+        if kind == "wish"
+        else "持仓的交易所公告，加上用股票名和所属板块搜到的新闻。"
+    )
     return {
         "status": "ok",
-        "note": "持仓的交易所公告，加上用股票名和所属板块搜到的新闻。",
+        "note": note,
         "names": names,
         "count": len(items),
         "partial": bool(errors),
@@ -292,21 +298,35 @@ def build_holding(held: list[dict], limit: int = 12, now: datetime | None = None
 
 def holding_for_user(codes: str = "") -> dict:
     """codes 形如 603986.SH:兆易创新,002428.SZ:云南锗业。有这份名单就用它，否则用当前登录用户的持仓。"""
+    return _news_for_user(codes, kind="hold")
+
+
+def wish_for_user(codes: str = "") -> dict:
+    """codes 形如 603986.SH:兆易创新。有这份名单就用它，否则用当前登录用户的想买。"""
+    return _news_for_user(codes, kind="wish")
+
+
+def _news_for_user(codes: str, *, kind: str) -> dict:
     picked = _held_from_codes(codes)
     if picked:
         _attach_sectors(picked)
-        return build_holding(picked)
-    from app.services.holdings_calc import positions
+        return build_holding(picked, kind=kind)
     from app.services.holdings_store import get_store
 
-    book, _notes = positions(get_store().trades())
-    held = [
-        {"ts_code": row["ts_code"], "name": row["name"]}
-        for row in book.values()
-        if row.get("qty")
-    ]
+    store = get_store()
+    if kind == "wish":
+        held = [{"ts_code": row["ts_code"], "name": row["name"]} for row in store.wishes()]
+    else:
+        from app.services.holdings_calc import positions
+
+        book, _notes = positions(store.trades())
+        held = [
+            {"ts_code": row["ts_code"], "name": row["name"]}
+            for row in book.values()
+            if row.get("qty")
+        ]
     _attach_sectors(held)
-    return build_holding(held)
+    return build_holding(held, kind=kind)
 
 
 def _held_from_codes(raw: str) -> list[dict]:

@@ -570,6 +570,18 @@ def market_holding_news():
         return jsonify({"error": str(exc)}), 500
 
 
+@bp.route("/market/wish-news", methods=["GET"])
+def market_wish_news():
+    """想买股票新闻。搜索逻辑和持仓股票新闻一样。要登录。"""
+    from app.services.market_intel import wish_for_user
+
+    try:
+        return jsonify(wish_for_user(request.args.get("codes") or ""))
+    except Exception as exc:
+        log.exception("market wish-news failed")
+        return jsonify({"error": str(exc)}), 500
+
+
 @bp.route("/market/overseas", methods=["GET"])
 def market_overseas():
     """外盘：美股隔夜指数 + 韩股 KOSPI / 龙头；?extra=105.TSLA,177.000270 追加自选。"""

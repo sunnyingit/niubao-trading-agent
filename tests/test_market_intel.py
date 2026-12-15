@@ -101,5 +101,46 @@ class HoldingNewsTest(unittest.TestCase):
             )
         got = {row["title"]: row["source_name"] for row in out["items"]}
         self.assertEqual(got["三花智控订单排到明年"], "三花智控 · 个股")
-        self.assertEqual(got["机器人板块今日走强"], "机器人 · 板块")
+        self.assertEqual(got["机器人板块今日走强"], "三花智控 · 机器人")
         self.assertNotIn("和这只股票无关", got)
+        self.assertTrue(all(row["kind"] == "hold" for row in out["items"]))
+
+    def test_wish_uses_same_search_with_wish_kind(self):
+        class Stock:
+            ts_code = "002475.SZ"
+            em_code = "SZ002475"
+
+        def search(keyword, _n):
+            if keyword == "立讯精密":
+                return [{"title": "立讯精密订单排到明年", "url": "http://n", "time": "2026-11-28 09:00:00"}]
+            if keyword == "消费电子":
+                return [{"title": "消费电子板块今日走强", "url": "http://s", "time": "2026-11-29"}]
+            return []
+
+        with mock.patch("app.tools.stock.resolve_stock", return_value=Stock()), \
+             mock.patch("app.services.news.fetch_announcements", return_value=[]), \
+             mock.patch("app.services.news.fetch_search_news", side_effect=search):
+            out = build_holding(
+                [{"ts_code": "002475.SZ", "name": "立讯精密", "sector": "消费电子"}],
+                limit=12, now=datetime(2026, 11, 30), kind="wish",
+            )
+        got = {row["title"]: row["source_name"] for row in out["items"]}
+        self.assertEqual(got["立讯精密订单排到明年"], "立讯精密 · 个股")
+        self.assertEqual(got["消费电子板块今日走强"], "立讯精密 · 消费电子")
+        self.assertTrue(all(row["kind"] == "wish" for row in out["items"]))
+        self.assertIn("想买", out["note"])
+
+    def test_wish_for_user_reads_open_wishes(self):
+        from app.services.market_intel import wish_for_user
+
+        class Store:
+            def wishes(self, status="open"):
+                return [{"ts_code": "002475.SZ", "name": "立讯精密"}]
+
+        with mock.patch("app.services.holdings_store.get_store", return_value=Store()), \
+             mock.patch("app.services.market_intel._attach_sectors"), \
+             mock.patch("app.services.market_intel.build_holding", return_value={"items": [], "kind": "wish"}) as built:
+            wish_for_user("")
+        built.assert_called_once()
+        self.assertEqual(built.call_args.args[0], [{"ts_code": "002475.SZ", "name": "立讯精密"}])
+        self.assertEqual(built.call_args.kwargs.get("kind"), "wish")

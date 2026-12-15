@@ -99,9 +99,11 @@ def create_app() -> Flask:
 
     @app.route("/market")
     def market_page():
-        from flask import send_from_directory
+        from flask import make_response, send_from_directory
 
-        return send_from_directory(app.static_folder, "market.html")
+        resp = make_response(send_from_directory(app.static_folder, "market.html"))
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     return app
 

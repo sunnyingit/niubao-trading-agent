@@ -270,23 +270,7 @@ def _bundle_key(day: date) -> str:
     return f"market_page:bundle:{day.isoformat()}"
 
 
-def _store_bundle(payload: dict, day: date, generation: int) -> dict:
-    with _REFRESH_LOCK:
-        if generation != _GENERATION:
-            return payload
-    cache.set(_bundle_key(day), payload, _BUNDLE_TTL)
-    market_disk.save_bundle(day.isoformat(), payload)
-    return payload
-
-
-def _bundle_tape_fresh(payload: dict) -> bool:
-    """收盘后若成交/宽度/涨跌停/指数仍停在上一交易日，不能当今天的复盘包。"""
-    from app.services.market_tape import _need_today_bar
-
-    token = str(payload.get("_day") or "")
-    end = token.replace("-", "")
-    if len(end) != 8 or not _need_today_bar(end):
-        return True
+def _tape_dates(payload: dict) -> list[str]:
     dates: list[str] = []
     for key in ("turnover", "breadth", "limits"):
         value = str((payload.get(key) or {}).get("date") or "").strip()
@@ -299,12 +283,63 @@ def _bundle_tape_fresh(payload: dict) -> bool:
     last = emotion.get("last") if isinstance(emotion.get("last"), dict) else {}
     if last.get("date"):
         dates.append(str(last["date"]).replace("-", "")[:8])
+    return [item for item in dates if len(item) == 8 and item.isdigit()]
+
+
+def _bundle_tape_complete(payload: dict) -> bool:
+    """成交/宽度/涨跌停/指数已经覆盖这份包标的那一天。缺日期或还停在前一天都不算齐。"""
+    token = str(payload.get("_day") or "").replace("-", "")[:8]
+    if len(token) != 8 or not token.isdigit():
+        return False
+    dates = _tape_dates(payload)
     if not dates:
+        return False
+    return all(item >= token for item in dates)
+
+
+def _should_persist_bundle(payload: dict, day: date) -> bool:
+    today = datetime.now(_ZONE).date()
+    if day < today:
         return True
-    return all(day >= end for day in dates)
+    return _bundle_tape_complete(payload)
 
 
-def _bundle_ok(payload: dict | None) -> bool:
+def _persist_bundle(day: date, payload: dict) -> None:
+    """今天的复盘要等盘后行情齐了才落盘。早上用昨日行情算出来的包只进内存。"""
+    token = day.isoformat()
+    if _should_persist_bundle(payload, day):
+        market_disk.save_bundle(token, payload)
+        return
+    disk = market_disk.load_bundle(token)
+    if disk and not _bundle_tape_complete(disk):
+        market_disk.drop(f"bundle:{token}")
+
+
+def _store_bundle(payload: dict, day: date, generation: int) -> dict:
+    with _REFRESH_LOCK:
+        if generation != _GENERATION:
+            return payload
+    payload["_tape_complete"] = _bundle_tape_complete(payload)
+    cache.set(_bundle_key(day), payload, _BUNDLE_TTL)
+    _persist_bundle(day, payload)
+    return payload
+
+
+def _bundle_tape_fresh(payload: dict) -> bool:
+    """过去的日历日可以当那天的定稿；今天必须成交/指数已经是当天。
+    早上用昨日行情写成「今天」的包不能当定稿，否则第二次打开会一直吃这份未齐数据。"""
+    token = str(payload.get("_day") or "").replace("-", "")[:8]
+    if len(token) != 8 or not token.isdigit():
+        return False
+    today = datetime.now(_ZONE).strftime("%Y%m%d")
+    if token < today:
+        return True
+    if token > today:
+        return False
+    return _bundle_tape_complete(payload)
+
+
+def _bundle_schema_ok(payload: dict | None) -> bool:
     """结论窗口改过之后，旧缓存里的板块分数不能再当今天的结果。"""
     if not payload:
         return False
@@ -317,15 +352,34 @@ def _bundle_ok(payload: dict | None) -> bool:
         return False
     if sectors.get("conclusion_days") != market_sector.CONCLUSION_DAYS:
         return False
-    return _bundle_tape_fresh(payload)
+    return True
+
+
+def _bundle_ok(payload: dict | None) -> bool:
+    return _bundle_schema_ok(payload) and _bundle_tape_fresh(payload)
+
+
+def _memory_preview_ok(payload: dict | None, day: date) -> bool:
+    """盘中未齐的今天包只认短 TTL 内存，给页面预览；不认磁盘，收盘后也不再当今天的复盘。"""
+    from app.services.market_tape import _need_today_bar
+
+    if not _bundle_schema_ok(payload):
+        return False
+    if payload.get("_day") != day.isoformat():
+        return False
+    if _bundle_tape_complete(payload):
+        return True
+    return not _need_today_bar(day.strftime("%Y%m%d"))
 
 
 def bundle(today: date | None = None) -> dict:
-    """首屏切片。内存或磁盘里有今天的结果就直接给；过了 5 分钟在后台重算。没有今天的就先给上一份。"""
+    """首屏切片。只有齐了的今天包才从磁盘直接给；过了 5 分钟在后台重算。没有今天的就先给上一份。"""
     day = today or datetime.now(_ZONE).date()
     key = _bundle_key(day)
     cached = cache.get(key)
     if _bundle_ok(cached):
+        return cached
+    if _memory_preview_ok(cached, day):
         return cached
     disk = market_disk.load_bundle(day.isoformat())
     age = market_disk.bundle_age(day.isoformat())
@@ -337,11 +391,13 @@ def bundle(today: date | None = None) -> dict:
         return disk
     with _BUNDLE_LOCK:
         cached = cache.get(key)
-        if _bundle_ok(cached):
+        if _bundle_ok(cached) or _memory_preview_ok(cached, day):
             return cached
         older = market_disk.latest_bundle()
-        if older and older.get("_day") != day.isoformat():
-            _kick(day)
+        if older and older.get("_day") != day.isoformat() and _bundle_ok(older):
+            holding = bool(cached) and _bundle_schema_ok(cached) and cached.get("_day") == day.isoformat()
+            if not holding:
+                _kick(day)
             return older
         with _REFRESH_LOCK:
             generation = _GENERATION
@@ -418,7 +474,11 @@ def ensure(parts: dict, names: tuple[str, ...], day: date) -> None:
     if refreshing:
         return
     cache.set(f"market_page:bundle:{token}", parts, _BUNDLE_TTL)
-    market_disk.save_bundle(token, parts)
+    try:
+        asof = date.fromisoformat(token)
+    except ValueError:
+        asof = day
+    _persist_bundle(asof, parts)
 
 
 def _safe(fn, default):
@@ -2328,7 +2388,7 @@ def build_summary(today: date | None = None, record: bool = True) -> dict:
     if "personal" not in parts and parts.get("_day") == day.isoformat() and day.isoformat() not in _REFRESHING:
         parts["personal"] = _personal(parts.get("watch") or [], day)
         cache.set(_bundle_key(day), parts, _BUNDLE_TTL)
-        market_disk.save_bundle(day.isoformat(), parts)
+        _persist_bundle(day, parts)
     summary = summarize(parts, day)
     # 后台正在用今天的数据重算时，这一份是旧结果，快照等重算完再记一次。
     if record and parts.get("_day") == day.isoformat() and day.isoformat() not in _REFRESHING:
