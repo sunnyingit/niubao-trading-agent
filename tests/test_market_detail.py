@@ -57,6 +57,9 @@ def test_tape_as_of_prefers_quote_not_calendar():
 def test_build_detail_review_as_of_uses_quote(monkeypatch):
     from app.services import market_detail
 
+    monkeypatch.setattr(market_detail, "_calendar_today", lambda: "2026-12-10")
+    monkeypatch.setattr(market_detail, "_is_trading_day", lambda day: False)
+    monkeypatch.setattr(market_detail, "_try_refresh_today", lambda: None)
     monkeypatch.setattr(market_detail.market_page, "build_summary", lambda: {
         "today": "2026-12-10",
         "generated_at": "2026-12-10 17:40",
@@ -73,7 +76,108 @@ def test_build_detail_review_as_of_uses_quote(monkeypatch):
     assert got["review"]["as_of"] == "2026-12-09"
     assert got["meta"]["today"] == "2026-12-09"
     assert got["meta"]["calendar_today"] == "2026-12-10"
-    assert any(f["id"] == "mk.tape.as_of" and "12-09" in f["text"] for f in got["review"]["facts"])
+    stamp = next(f["text"] for f in got["review"]["facts"] if f["id"] == "mk.tape.as_of")
+    assert "12-09" in stamp
+
+
+def test_build_detail_withholds_stale_trading_day(monkeypatch):
+    from app.services import market_detail
+
+    monkeypatch.setattr(market_detail, "_calendar_today", lambda: "2026-12-15")
+    monkeypatch.setattr(market_detail, "_is_trading_day", lambda day: True)
+    monkeypatch.setattr(market_detail, "_try_refresh_today", lambda: None)
+    monkeypatch.setattr(market_detail.market_page, "build_summary", lambda: {
+        "today": "2026-12-15",
+        "generated_at": "2026-12-15 15:30",
+        "dates": {"quote": "2026-12-14", "money": "2026-12-14"},
+        "indexes": [{"name": "上证指数", "pct": 0.1, "date": "2026-12-14"}],
+        "conclusion": {"level": "中性", "tilt": "均衡", "headline": "宽基异动", "action": "拿着", "gate_text": "先看", "signals": []},
+        "sectors": {"headline": "科创创业最强"},
+        "money": {"label": "观望", "summary": "两融约 2.20 万亿"},
+        "team": {},
+        "mood": {},
+        "analyst": {},
+    })
+    got = market_detail.build_detail()
+    facts = got["review"]["facts"]
+    assert got["review_state"] == "pending"
+    assert got["meta"]["fresh"] is False
+    assert got["meta"]["pending"] is True
+    assert got["indexes"] == []
+    assert got["conclusion"]["level"] == ""
+    assert {f["id"] for f in facts} == {"mk.tape.as_of"}
+    stamp = facts[0]["text"]
+    assert "先不给" in stamp and "12-15" in stamp
+    assert "2.20" not in stamp and "万亿" not in stamp and "科创" not in stamp
+
+
+def test_project_facts_ignores_stale_bundle_today(monkeypatch):
+    from app.services import market_detail
+
+    monkeypatch.setattr(market_detail, "_calendar_today", lambda: "2026-12-15")
+    facts = project_facts({
+        "today": "2026-12-14",
+        "dates": {"quote": "2026-12-14", "money": "2026-12-14"},
+        "indexes": [{"name": "上证指数", "pct": 0.1, "date": "2026-12-14"}],
+        "conclusion": {},
+    })
+    stamp = next(f["text"] for f in facts if f["id"] == "mk.tape.as_of")
+    assert "先不给" in stamp
+    assert "12-15" in stamp and "12-14" in stamp
+
+
+def test_build_detail_peek_skips_refresh(monkeypatch):
+    from app.services import market_detail
+
+    called = []
+    monkeypatch.setattr(market_detail, "_calendar_today", lambda: "2026-12-15")
+    monkeypatch.setattr(market_detail, "_is_trading_day", lambda day: True)
+    monkeypatch.setattr(market_detail, "_try_refresh_today", lambda: called.append("refresh"))
+    monkeypatch.setattr(market_detail.market_page, "build_summary", lambda: {
+        "today": "2026-12-15",
+        "dates": {"quote": "2026-12-14", "money": "2026-12-14"},
+        "indexes": [{"name": "上证指数", "pct": 0.1, "date": "2026-12-14"}],
+        "conclusion": {},
+        "sectors": {},
+        "money": {},
+        "team": {},
+        "mood": {},
+        "analyst": {},
+    })
+    got = market_detail.build_detail(peek=True)
+    assert called == []
+    assert got["review_state"] == "pending"
+    assert "先不给" in got["review"]["facts"][0]["text"]
+
+
+def test_build_reply_fund_not_today(monkeypatch):
+    from app.services import market_detail
+
+    monkeypatch.setattr(market_detail, "_calendar_today", lambda: "2026-12-15")
+    monkeypatch.setattr(market_detail, "_is_trading_day", lambda day: True)
+    monkeypatch.setattr(market_detail, "_try_refresh_today", lambda: None)
+    monkeypatch.setattr(market_detail.market_page, "build_summary", lambda: {
+        "today": "2026-12-14",
+        "dates": {"quote": "2026-12-14", "money": "2026-12-14"},
+        "indexes": [{"date": "2026-12-14"}],
+    })
+    monkeypatch.setattr(market_detail.market_page, "build_tab", lambda part, today=None: {
+        "title": "钱有没有进来",
+        "label": "观望",
+        "summary": "两融持平",
+        "as_of": "2026-12-14",
+        "sections": [],
+    })
+    monkeypatch.setattr(market_detail, "fund_card_extra", lambda: ([], ""))
+    got = market_detail.build_reply("fund")
+    assert got["pending"] is True
+    assert got["fresh"] is False
+    assert got["as_of"] == ""
+    assert got["blocks"] == []
+    assert "两融" not in got["text"]
+    assert "先不给" in got["text"]
+    assert len(got["facts"]) == 1
+    assert got["facts"][0]["id"] == "mk.tape.as_of"
 
 
 def test_project_facts_tape_streak_and_money():

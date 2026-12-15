@@ -3155,6 +3155,7 @@ def _fund_tab(parts: dict, day: date) -> dict:
     ]
     return {
         "title": "钱有没有进来", "label": _money_word(money["tier"]), "tone": money["tone"],
+        "as_of": turn.get("date") or etf.get("latest_date") or margin.get("date") or "",
         "age": _age(margin.get("date", ""), day, previous),
         "summary": money["head"]["summary"],
         "lead": "",

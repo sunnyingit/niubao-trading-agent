@@ -445,8 +445,9 @@ def market_detail(ts_code: str):
         return jsonify({"error": f"未找到股票: {ts_code}"}), 404
     from app.services.market_detail import build_detail, failed_payload
 
+    peek = str(request.args.get("peek") or "").strip().lower() in ("1", "true", "yes")
     try:
-        return jsonify(build_detail(stock))
+        return jsonify(build_detail(stock, peek=peek))
     except Exception as exc:
         log.exception("market detail failed")
         return jsonify(failed_payload(stock, str(exc))), 500

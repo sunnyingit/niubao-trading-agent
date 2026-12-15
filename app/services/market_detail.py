@@ -5,11 +5,101 @@
 
 from __future__ import annotations
 
+import time
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.services import market_page
 
 PARTS = ("fund", "team", "sector", "mood", "cal", "macro", "topflow", "limits", "hot")
+_ZONE = ZoneInfo("Asia/Shanghai")
+
+
+def _calendar_today() -> str:
+    """墙上的自然日。磁盘里昨天的包也会写 today=昨天，不能拿来当「今天」。"""
+    return datetime.now(_ZONE).date().isoformat()
+
+
+def _iso_day(value: str) -> str:
+    raw = str(value or "").strip().replace("-", "")[:8]
+    if len(raw) == 8 and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+    text = str(value or "").strip()
+    return text[:10] if len(text) >= 10 else text
+
+
+def _short_day(day: str) -> str:
+    day = _iso_day(day)
+    return day[5:10] if len(day) >= 10 else day
+
+
+def _is_trading_day(day: str) -> bool:
+    text = _iso_day(day)
+    if len(text) < 10:
+        return False
+    try:
+        from app.scheduler.calendar import TradingCalendar
+
+        return bool(TradingCalendar().is_trading_day(date.fromisoformat(text)))
+    except Exception:
+        return date.fromisoformat(text).weekday() < 5
+
+
+def _withhold_until_today(tape_day: str, calendar: str | None = None) -> bool:
+    """交易日必须用当天行情做复盘；未齐就不给上一交易日的数。休市日可以给最近一个交易日。"""
+    calendar = _iso_day(calendar or _calendar_today())
+    tape_day = _iso_day(tape_day)
+    if not calendar or not _is_trading_day(calendar):
+        return False
+    return tape_day != calendar
+
+
+def _pending_note(tape_day: str, calendar: str) -> str:
+    today = _short_day(calendar) or calendar
+    tape = _short_day(tape_day)
+    if tape:
+        return (
+            f"今天（{today}）的大盘数据还没取到，行情停在 {tape}。"
+            f"今天的复盘先不给，不要用 {tape} 的数字凑一份。"
+        )
+    return f"今天（{today}）的大盘数据还没取到。今天的复盘先不给。"
+
+
+def _day_note(tape_day: str, calendar: str | None = None) -> tuple[str, bool]:
+    """fresh=False 时，分析师不能把这片数写成今日复盘。"""
+    calendar = _iso_day(calendar or _calendar_today())
+    tape_day = _iso_day(tape_day)
+    if not tape_day:
+        return "行情日期未知，不要写成今天的复盘。", False
+    if calendar and tape_day != calendar:
+        if _is_trading_day(calendar):
+            return _pending_note(tape_day, calendar), False
+        return f"休市。这份是 {_short_day(tape_day)} 收盘，不是自然日 {_short_day(calendar)}。", True
+    return f"行情日 {_short_day(tape_day)}。", True
+
+
+_last_today_refresh = 0.0
+
+
+def _try_refresh_today() -> None:
+    """盘后未齐时同步重算一次今天，避免一直吃昨天的包。"""
+    global _last_today_refresh
+    from app.services.market_tape import _need_today_bar
+
+    calendar = _calendar_today()
+    if not _is_trading_day(calendar):
+        return
+    if not _need_today_bar(calendar.replace("-", "")):
+        return
+    now = time.monotonic()
+    if now - _last_today_refresh < 90:
+        return
+    _last_today_refresh = now
+    try:
+        market_page.refresh(date.fromisoformat(calendar))
+    except Exception:
+        _last_today_refresh = 0.0
 
 
 def _tape_as_of(summary: dict) -> str:
@@ -17,19 +107,32 @@ def _tape_as_of(summary: dict) -> str:
     dates = summary.get("dates") if isinstance(summary.get("dates"), dict) else {}
     for key in ("quote", "money"):
         value = str((dates or {}).get(key) or "").strip()
-        if len(value) >= 10:
-            return value[:10]
+        if len(value) >= 8:
+            day = _iso_day(value)
+            if day:
+                return day
     indexes = summary.get("indexes") if isinstance(summary.get("indexes"), list) else []
     if indexes and isinstance(indexes[0], dict):
         value = str(indexes[0].get("date") or "").strip()
-        if len(value) >= 10:
-            return value[:10]
-    return str(summary.get("today") or "").strip()[:10]
+        if len(value) >= 8:
+            day = _iso_day(value)
+            if day:
+                return day
+    return _iso_day(str(summary.get("today") or "").strip())
 
 
-def build_detail(stock: Any | None = None) -> dict:
+def build_detail(stock: Any | None = None, peek: bool = False) -> dict:
     summary = market_page.build_summary()
     tape_day = _tape_as_of(summary)
+    calendar = _calendar_today()
+    if _withhold_until_today(tape_day, calendar):
+        if not peek:
+            _try_refresh_today()
+            summary = market_page.build_summary()
+            tape_day = _tape_as_of(summary)
+    if _withhold_until_today(tape_day, calendar):
+        return _pending_detail(stock, tape_day, calendar)
+    _, fresh = _day_note(tape_day, calendar)
     facts = project_facts(summary)
     concl = summary.get("conclusion") if isinstance(summary.get("conclusion"), dict) else {}
     sectors = summary.get("sectors") if isinstance(summary.get("sectors"), dict) else {}
@@ -43,7 +146,8 @@ def build_detail(stock: Any | None = None) -> dict:
             "as_of": tape_day or summary.get("generated_at") or summary.get("today") or "",
             "state": "ok",
             "today": tape_day or summary.get("today") or "",
-            "calendar_today": summary.get("today") or "",
+            "calendar_today": calendar,
+            "fresh": fresh,
             "generated_at": summary.get("generated_at") or "",
         },
         "review": {
@@ -89,18 +193,21 @@ def failed_payload(stock: Any | None, error: str) -> dict:
 def build_reply(part: str, **kwargs) -> dict:
     if part not in PARTS:
         raise ValueError("part 必须是 " + "、".join(PARTS))
+    blocked = _pending_if_needed(part)
+    if blocked:
+        return blocked
     if part == "topflow":
         from app.services import market_flow_rank
 
-        return market_flow_rank.reply_slice(
+        return _stamp_reply(market_flow_rank.reply_slice(
             days=int(kwargs.get("days") or 1),
             side=str(kwargs.get("side") or "both"),
             limit=int(kwargs.get("limit") or 10),
-        )
+        ))
     if part == "limits":
-        return reply_limits()
+        return _stamp_reply(reply_limits())
     if part == "hot":
-        return reply_hot()
+        return _stamp_reply(reply_hot())
     tab = market_page.build_tab(part)
     out = slim_tab(part, tab if isinstance(tab, dict) else {})
     if part == "fund":
@@ -109,17 +216,14 @@ def build_reply(part: str, **kwargs) -> dict:
         _merge_extra(out, *team_pane_extra())
     elif part == "sector":
         _merge_extra(out, *sector_board_extra(tab if isinstance(tab, dict) else {}))
-    return out
+    return _stamp_reply(out)
 
 
 def project_facts(summary: dict) -> list[dict]:
     facts: list[dict] = []
     tape_day = _tape_as_of(summary)
-    calendar = str(summary.get("today") or "").strip()[:10]
     if tape_day:
-        stamp = f"行情截至 {tape_day[5:] if len(tape_day) >= 10 else tape_day}"
-        if calendar and calendar != tape_day:
-            stamp += f"（自然日 {calendar[5:] if len(calendar) >= 10 else calendar}，当日收盘数据尚未齐）"
+        stamp, _ = _day_note(tape_day, _calendar_today())
         facts.append(_fact("mk.tape.as_of", "行情日期", "日期", stamp))
     concl = summary.get("conclusion") if isinstance(summary.get("conclusion"), dict) else {}
     level = str(concl.get("level") or "")
@@ -218,6 +322,106 @@ def project_facts(summary: dict) -> list[dict]:
         facts.append(_fact("mk.sector.headline", "市场板块", "板块", str(sectors["headline"])))
 
     return facts
+
+
+def _pending_detail(stock: Any | None, tape_day: str, calendar: str) -> dict:
+    note = _pending_note(tape_day, calendar)
+    return {
+        "ts_code": getattr(stock, "ts_code", "") or "",
+        "stock_name": getattr(stock, "name", "") or "",
+        "dimension": "market",
+        "status": "ok",
+        "review_state": "pending",
+        "meta": {
+            "as_of": "",
+            "state": "pending",
+            "today": "",
+            "calendar_today": calendar,
+            "fresh": False,
+            "pending": True,
+            "generated_at": "",
+        },
+        "review": {
+            "as_of": "",
+            "facts": [_fact("mk.tape.as_of", "行情日期", "日期", note)],
+            "items": [],
+            "missing": ["today_tape"],
+        },
+        "conclusion": {
+            "level": "", "tilt": "", "headline": "", "action": "", "note": note, "gate_text": "",
+        },
+        "indexes": [],
+        "sectors": {"headline": "", "date": "", "buckets": []},
+    }
+
+
+def _pending_reply(part: str, tape_day: str, calendar: str) -> dict:
+    note = _pending_note(tape_day, calendar)
+    return {
+        "part": part,
+        "dimension": "market",
+        "source": "market_tab",
+        "title": _PART_TITLE.get(part, part),
+        "as_of": "",
+        "calendar_today": calendar,
+        "fresh": False,
+        "pending": True,
+        "day_note": note,
+        "facts": [_fact("mk.tape.as_of", "行情日期", "日期", note)],
+        "blocks": [],
+        "lists": {},
+        "text": note,
+        "review_state": "pending",
+    }
+
+
+def _pending_if_needed(part: str) -> dict | None:
+    try:
+        summary = market_page.build_summary()
+    except Exception:
+        summary = {}
+    calendar = _calendar_today()
+    tape_day = _tape_as_of(summary) if isinstance(summary, dict) else ""
+    if not _withhold_until_today(tape_day, calendar):
+        return None
+    _try_refresh_today()
+    try:
+        summary = market_page.build_summary()
+        tape_day = _tape_as_of(summary) if isinstance(summary, dict) else tape_day
+    except Exception:
+        pass
+    if not _withhold_until_today(tape_day, calendar):
+        return None
+    return _pending_reply(part, tape_day, calendar)
+
+
+def _stamp_reply(out: dict) -> dict:
+    """追问分片必须带行情日。交易日未齐则整片撤回，不把昨天的表留给模型。"""
+    if not isinstance(out, dict):
+        return out
+    tape_day = _iso_day(str(out.get("as_of") or out.get("date") or ""))
+    if not tape_day:
+        try:
+            tape_day = _tape_as_of(market_page.build_summary())
+        except Exception:
+            tape_day = ""
+    calendar = _calendar_today()
+    if _withhold_until_today(tape_day, calendar):
+        return _pending_reply(str(out.get("part") or ""), tape_day, calendar)
+    note, fresh = _day_note(tape_day, calendar)
+    out["as_of"] = tape_day
+    out["calendar_today"] = calendar
+    out["fresh"] = fresh
+    out["pending"] = False
+    out["day_note"] = note
+    facts = [item for item in (out.get("facts") or []) if isinstance(item, dict)]
+    if not any(item.get("id") == "mk.tape.as_of" for item in facts):
+        facts.insert(0, _fact("mk.tape.as_of", "行情日期", "日期", note))
+        out["facts"] = facts
+    text = str(out.get("text") or "").strip()
+    if note and not text.startswith(note):
+        out["text"] = note + ("；" + text if text else "")
+    return out
 
 
 def slim_tab(part: str, tab: dict) -> dict:
